@@ -110,8 +110,8 @@ class $modify(BeamPlayLayer, PlayLayer) {
         std::vector<beambot::BeamRay> m_lastRays;
     };
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         auto& ctrl = BeamBotController::get();
         ctrl.extractLevelFromPlayLayer(this);

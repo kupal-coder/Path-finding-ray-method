@@ -169,9 +169,8 @@ void BeamBotController::extractLevelFromPlayLayer(PlayLayer* playLayer) {
     std::vector<beambot::GameObjectLite> extracted;
     extracted.reserve(playLayer->m_objects->count());
 
-    CCObject* obj = nullptr;
-    CCARRAY_FOREACH(playLayer->m_objects, obj) {
-        if (auto gameObj = static_cast<GameObject*>(obj)) {
+    for (auto* gameObj : CCArrayExt<GameObject*>(playLayer->m_objects)) {
+        if (gameObj) {
             auto lite = classifyObject(gameObj);
             if (lite.id >= 0) {
                 extracted.push_back(lite);
