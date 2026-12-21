@@ -1,0 +1,70 @@
+{
+	"geode": "6.1.0",
+	"gd": {
+		"android": "2.2091",
+		"win": "2.2081"
+	},
+	"id": "square3ang.beambot",
+	"name": "BeamBot",
+	"version": "v1.1.0",
+	"developer": "kupal-coder",
+	"description": "Minimum-click auto-play bot using invisible beam lookahead, 0-1 BFS / Dijkstra pathfinding, 240-tick rollback backtracking, all 8 gamemodes (Big/Mini, Normal/Upside-Down), Ship 2.1/2.2 physics, and both Pre-Compute and Live Compute modes.",
+	"settings": {
+		"enabled": {
+			"type": "bool",
+			"name": "Enable BeamBot",
+			"description": "Master toggle for BeamBot auto-play.",
+			"default": true
+		},
+		"mode": {
+			"type": "string",
+			"name": "Solver Mode",
+			"description": "precompute = solve before/outside gameplay; live = compute ahead while playing.",
+			"default": "live",
+			"one-of": ["precompute", "live"]
+		},
+		"ship-physics": {
+			"type": "string",
+			"name": "Ship Physics Version",
+			"description": "Choose between classic 2.1 ship physics or tighter 2.2 ship physics.",
+			"default": "2.2",
+			"one-of": ["2.1", "2.2"]
+		},
+		"beam-horizon": {
+			"type": "int",
+			"name": "Beam Horizon (ticks)",
+			"description": "How many ticks forward each invisible beam probes at 240 TPS.",
+			"default": 48,
+			"min": 8,
+			"max": 240
+		},
+		"rollback-window": {
+			"type": "int",
+			"name": "Rollback Window (ticks)",
+			"description": "If all ticks in this window die, roll back to a known-safe anchor and try another path.",
+			"default": 240,
+			"min": 30,
+			"max": 480
+		},
+		"target-tps-budget": {
+			"type": "int",
+			"name": "Search Budget (ticks/sec)",
+			"description": "Target search effort per real second (2400 = 10s of 240 TPS game time per 1s).",
+			"default": 2400,
+			"min": 240,
+			"max": 48000
+		},
+		"debug-beam": {
+			"type": "bool",
+			"name": "Show Debug Beam",
+			"description": "Draw projected invisible beam rays and planned path inside the level.",
+			"default": true
+		},
+		"continuous-optimize": {
+			"type": "bool",
+			"name": "Continuous Min-Click Optimization",
+			"description": "Keep searching for fewer-click paths after reaching a safe solution.",
+			"default": true
+		}
+	}
+}
