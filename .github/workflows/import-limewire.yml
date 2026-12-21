@@ -6,6 +6,7 @@ on:
       - arena/f2954a41-path-finding-ray-method
     paths:
       - ".github/workflows/import-limewire.yml"
+      - ".github/scripts/**"
   workflow_dispatch:
 
 permissions:
