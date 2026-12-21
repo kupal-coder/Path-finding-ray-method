@@ -23,11 +23,19 @@ const log = (s) => {
   console.log(s);
   netLog.push(s);
 };
-page.on("request", (r) => log(`REQ ${r.method()} ${r.url()}`));
+page.on("request", (r) => {
+  const u = r.url();
+  if (!/build\/chunks|build\/assets|googletagmanager|google-analytics|sentry|doubleclick|cloudflareinsights|cdn-cgi/.test(u)) {
+    log(`REQ ${r.method()} ${u}`);
+  }
+});
 page.on("response", (r) => {
-  const ct = r.headers()["content-type"] || "";
-  const cd = r.headers()["content-disposition"] || "";
-  log(`RES ${r.status()} ${r.url()} ct=${ct}${cd ? ` cd=${cd}` : ""}`);
+  const u = r.url();
+  if (!/build\/chunks|build\/assets|googletagmanager|google-analytics|sentry|doubleclick|cloudflareinsights|cdn-cgi/.test(u)) {
+    const ct = r.headers()["content-type"] || "";
+    const cd = r.headers()["content-disposition"] || "";
+    log(`RES ${r.status()} ${u} ct=${ct}${cd ? ` cd=${cd}` : ""}`);
+  }
 });
 page.on("console", (m) => {
   if (m.type() === "error") log(`CONSOLE-ERR ${m.text()}`);
@@ -50,28 +58,7 @@ context.on("download", (d) => {
 const race = (ms) =>
   Promise.race([downloadPromise, new Promise((r) => setTimeout(() => r(null), ms))]);
 
-const consentButtons = [
-  "Accept all",
-  "Accept All",
-  "Accept",
-  "Reject all",
-  "Reject All",
-  "Got it",
-  "Continue",
-  "I agree",
-  "OK",
-];
-async function dismissConsent() {
-  for (const t of consentButtons) {
-    try {
-      await page.click(`button:has-text("${t}")`, { timeout: 700 });
-      log(`dismissed consent: ${t}`);
-      await page.waitForTimeout(500);
-    } catch {
-      /* not present */
-    }
-  }
-}
+const norm = (s) => (s || "").trim().replace(/\s+/g, " ");
 
 async function enumerateControls() {
   try {
@@ -82,34 +69,54 @@ async function enumerateControls() {
           tag: e.tagName,
           text: (e.innerText || "").trim().replace(/\s+/g, " ").slice(0, 80),
           href: e.getAttribute("href"),
-          cls: (e.className || "").toString().slice(0, 80),
         }))
         .filter((c) => c.text || c.href)
     );
-    log(`--- controls on page ---\n${JSON.stringify(controls, null, 1)}\n--- end controls ---`);
+    log(`--- controls ---\n${JSON.stringify(controls)}\n--- end controls ---`);
   } catch (e) {
     log(`enumerate failed: ${e.message}`);
   }
 }
 
-async function tryClickDownload() {
-  const selectors = [
-    'button:has-text("Download")',
-    'a:has-text("Download")',
-    '[role="button"]:has-text("Download")',
-    'button:has-text("Save")',
-    'a[download]',
-    'button:has-text("Start")',
-  ];
-  for (const sel of selectors) {
+// Try progressively: primary CTA, generic Download, icon Download — only on
+// visible elements; fall back to a JS .click() if Playwright deems the
+// element unactionable.
+async function clickDownloadButtons() {
+  const matches = (text) =>
+    text === "Download file" ||
+    text === "Download" ||
+    text.startsWith('Download "');
+
+  const els = await page.$$("button, a, [role=button]");
+  let tried = 0;
+  for (const el of els) {
+    let text = "";
     try {
-      await page.click(sel, { timeout: 3000 });
-      log(`clicked: ${sel}`);
-      return true;
+      text = norm(await el.textContent());
     } catch {
-      log(`no match: ${sel}`);
+      continue;
+    }
+    if (!matches(text)) continue;
+    const visible = await el.isVisible().catch(() => false);
+    log(`candidate "${text}" visible=${visible}`);
+    if (!visible) continue;
+    tried += 1;
+    try {
+      await el.click({ timeout: 6000 });
+      log(`clicked (playwright): "${text}"`);
+      return true;
+    } catch (e) {
+      log(`playwright click failed for "${text}": ${e.message.split("\n")[0]}`);
+      try {
+        await el.evaluate((b) => b.click());
+        log(`clicked (js): "${text}"`);
+        return true;
+      } catch (e2) {
+        log(`js click failed for "${text}": ${e2.message.split("\n")[0]}`);
+      }
     }
   }
+  log(`no clickable download control (tried=${tried})`);
   return false;
 }
 
@@ -139,33 +146,31 @@ try {
   log(`navigating to share link...`);
   await page.goto(LINK, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT });
 
-  // 1) maybe the download starts automatically
-  download = await race(15_000);
+  // Wait for the primary CTA so we know the app hydrated.
+  try {
+    await page.waitForSelector('button:text-is("Download file")', { timeout: 30000 });
+    log("primary CTA present");
+  } catch {
+    log("primary CTA not found within 30s");
+  }
+  await enumerateControls();
 
-  // 2) dismiss consent overlays, click the download button(s)
-  if (!download) {
-    await page.waitForTimeout(3000);
-    await dismissConsent();
-    await enumerateControls();
-    if (await tryClickDownload()) {
-      download = await race(25_000);
-    }
+  // Attempt 1
+  if (await clickDownloadButtons()) {
+    download = await race(40_000);
   }
 
-  // 3) retry: wait longer for any "preparing..." phase, click again
-  if (!download) {
-    log("waiting for any preparing phase...");
-    download = await race(15_000);
-  }
-
-  // 4) last attempt: fresh page, dismiss, click immediately
+  // Attempt 2: fresh load, click again
   if (!download) {
     log("retrying with fresh page load...");
     await page.goto(LINK, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT });
-    await page.waitForTimeout(5000);
-    await dismissConsent();
-    await tryClickDownload();
-    download = await race(30_000);
+    try {
+      await page.waitForSelector('button:text-is("Download file")', { timeout: 30000 });
+    } catch {}
+    await page.waitForTimeout(1500);
+    if (await clickDownloadButtons()) {
+      download = await race(40_000);
+    }
   }
 
   if (download) {
@@ -177,7 +182,7 @@ try {
     log(`SAVED ${OUT} (${size} bytes) filename=${download.suggestedFilename()}`);
     if (size === 0) throw new Error("downloaded file is empty");
   } else {
-    throw new Error("no download event captured");
+    throw new Error("no download event captured after clicking");
   }
 } catch (err) {
   errorMsg = err.message;
