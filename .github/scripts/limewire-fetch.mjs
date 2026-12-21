@@ -19,19 +19,78 @@ const context = await browser.newContext({ acceptDownloads: true });
 const page = await context.newPage();
 
 const netLog = [];
-page.on("request", (r) => netLog.push(`REQ ${r.method()} ${r.url()}`));
-page.on("response", (r) => netLog.push(`RES ${r.status()} ${r.url()}`));
+const log = (s) => {
+  console.log(s);
+  netLog.push(s);
+};
+page.on("request", (r) => log(`REQ ${r.method()} ${r.url()}`));
+page.on("response", (r) => {
+  const ct = r.headers()["content-type"] || "";
+  const cd = r.headers()["content-disposition"] || "";
+  log(`RES ${r.status()} ${r.url()} ct=${ct}${cd ? ` cd=${cd}` : ""}`);
+});
 page.on("console", (m) => {
-  if (m.type() === "error") netLog.push(`CONSOLE-ERR ${m.text()}`);
+  if (m.type() === "error") log(`CONSOLE-ERR ${m.text()}`);
+});
+page.on("popup", (p) => log(`POPUP ${p.url()}`));
+page.on("framenavigated", (f) => {
+  if (f === page.mainFrame()) log(`NAV ${f.url()}`);
 });
 
-// Shared waiter so a download starting at any point is caught exactly once.
-const dlWait = page
-  .waitForEvent("download", { timeout: 120_000 })
-  .then((d) => d, () => null);
+// Catch downloads from the main page AND any popup/worker-initiated ones.
+let gotDownload = null;
+let resolveDownload = null;
+const downloadPromise = new Promise((r) => (resolveDownload = r));
+context.on("download", (d) => {
+  gotDownload = d;
+  log(`DOWNLOAD-EVENT suggested=${d.suggestedFilename()} url=${d.url()}`);
+  resolveDownload(d);
+});
 
-const race = (promise, ms) =>
-  Promise.race([promise, new Promise((r) => setTimeout(() => r(null), ms))]);
+const race = (ms) =>
+  Promise.race([downloadPromise, new Promise((r) => setTimeout(() => r(null), ms))]);
+
+const consentButtons = [
+  "Accept all",
+  "Accept All",
+  "Accept",
+  "Reject all",
+  "Reject All",
+  "Got it",
+  "Continue",
+  "I agree",
+  "OK",
+];
+async function dismissConsent() {
+  for (const t of consentButtons) {
+    try {
+      await page.click(`button:has-text("${t}")`, { timeout: 700 });
+      log(`dismissed consent: ${t}`);
+      await page.waitForTimeout(500);
+    } catch {
+      /* not present */
+    }
+  }
+}
+
+async function enumerateControls() {
+  try {
+    const controls = await page.$$eval("button, a, [role=button]", (els) =>
+      els
+        .slice(0, 80)
+        .map((e) => ({
+          tag: e.tagName,
+          text: (e.innerText || "").trim().replace(/\s+/g, " ").slice(0, 80),
+          href: e.getAttribute("href"),
+          cls: (e.className || "").toString().slice(0, 80),
+        }))
+        .filter((c) => c.text || c.href)
+    );
+    log(`--- controls on page ---\n${JSON.stringify(controls, null, 1)}\n--- end controls ---`);
+  } catch (e) {
+    log(`enumerate failed: ${e.message}`);
+  }
+}
 
 async function tryClickDownload() {
   const selectors = [
@@ -40,70 +99,94 @@ async function tryClickDownload() {
     '[role="button"]:has-text("Download")',
     'button:has-text("Save")',
     'a[download]',
+    'button:has-text("Start")',
   ];
   for (const sel of selectors) {
     try {
       await page.click(sel, { timeout: 3000 });
-      console.log(`clicked: ${sel}`);
+      log(`clicked: ${sel}`);
       return true;
     } catch {
-      console.log(`no match: ${sel}`);
+      log(`no match: ${sel}`);
     }
   }
   return false;
 }
 
+function writeDiagnostics(errMsg) {
+  try {
+    fs.writeFileSync("netlog.txt", netLog.join("\n"));
+  } catch {}
+  (async () => {
+    try {
+      const text = await page.innerText("body");
+      fs.writeFileSync("pagetext.txt", text.slice(0, 8000));
+      const short = text.replace(/\s+/g, " ").slice(0, 250);
+      console.log(`::error title=LimeWire download failed::${errMsg} | page: ${short}`);
+    } catch {}
+    try {
+      fs.writeFileSync("page-snapshot.html", await page.content());
+    } catch {}
+    try {
+      await page.screenshot({ path: "page-screenshot.png", fullPage: true });
+    } catch {}
+  })();
+}
+
 let download = null;
+let errorMsg = "unknown";
 try {
-  console.log(`navigating to share link...`);
+  log(`navigating to share link...`);
   await page.goto(LINK, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT });
 
   // 1) maybe the download starts automatically
-  download = await race(dlWait, 10_000);
+  download = await race(15_000);
 
-  // 2) otherwise click the download button(s)
+  // 2) dismiss consent overlays, click the download button(s)
   if (!download) {
-    // give React/Vue a moment to hydrate
     await page.waitForTimeout(3000);
+    await dismissConsent();
+    await enumerateControls();
     if (await tryClickDownload()) {
-      download = await race(dlWait, 20_000);
+      download = await race(25_000);
     }
   }
 
-  // 3) last attempt: reload and click immediately after hydration
+  // 3) retry: wait longer for any "preparing..." phase, click again
   if (!download) {
-    console.log("retrying with fresh page load...");
+    log("waiting for any preparing phase...");
+    download = await race(15_000);
+  }
+
+  // 4) last attempt: fresh page, dismiss, click immediately
+  if (!download) {
+    log("retrying with fresh page load...");
     await page.goto(LINK, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT });
     await page.waitForTimeout(5000);
+    await dismissConsent();
     await tryClickDownload();
-    download = await race(dlWait, 30_000);
+    download = await race(30_000);
   }
 
   if (download) {
-    download.on("failure", (e) => console.log(`download failed: ${e}`));
+    download.on("failure", (e) => log(`download failed: ${e}`));
     const failure = await download.failure();
     if (failure) throw new Error(`download failed: ${failure}`);
     await download.saveAs(OUT);
     const size = fs.statSync(OUT).size;
-    console.log(`SAVED ${OUT} (${size} bytes) filename=${download.suggestedFilename()}`);
+    log(`SAVED ${OUT} (${size} bytes) filename=${download.suggestedFilename()}`);
     if (size === 0) throw new Error("downloaded file is empty");
   } else {
     throw new Error("no download event captured");
   }
 } catch (err) {
-  console.error(`ERROR: ${err.message}`);
-  try {
-    const text = await page.innerText("body");
-    console.log(`--- page text ---\n${text.slice(0, 3000)}\n--- end page text ---`);
-    fs.writeFileSync("page-snapshot.html", await page.content());
-    await page.screenshot({ path: "page-screenshot.png", fullPage: true });
-  } catch (e) {
-    console.error(`snapshot failed: ${e.message}`);
-  }
-  console.log(`--- network log ---\n${netLog.join("\n")}`);
+  errorMsg = err.message;
+  console.error(`ERROR: ${errorMsg}`);
+  writeDiagnostics(errorMsg);
+  await new Promise((r) => setTimeout(r, 500)); // let diagnostics flush
   await browser.close();
   process.exit(1);
 }
 
-console.log(`--- network log ---\n${netLog.join("\n")}`);
+fs.writeFileSync("netlog.txt", netLog.join("\n"));
 await browser.close();
