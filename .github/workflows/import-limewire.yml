@@ -1,0 +1,63 @@
+name: Import LimeWire file
+
+on:
+  push:
+    branches:
+      - arena/f2954a41-path-finding-ray-method
+    paths:
+      - ".github/workflows/import-limewire.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: import-limewire
+  cancel-in-progress: false
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Playwright
+        run: |
+          npm install playwright@latest
+          npx playwright install --with-deps chromium
+
+      - name: Download file from LimeWire
+        env:
+          LW_LINK: "https://limewire.com/d/vduDr#vwNmcC1FW9"
+          LW_OUT: "BeamBot_Geode_v1.3.1_GitHubActions.zip"
+        run: node .github/scripts/limewire-fetch.mjs
+
+      - name: Verify and extract (zip-slip safe)
+        run: |
+          set -e
+          ls -la
+          file "${LW_OUT:-BeamBot_Geode_v1.3.1_GitHubActions.zip}"
+          python3 .github/scripts/safe_extract.py BeamBot_Geode_v1.3.1_GitHubActions.zip extracted
+          echo "=== extracted tree ==="
+          find extracted -type f | sort
+
+      - name: Commit imported files
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p imported
+          cp -r extracted/. imported/
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing new to commit"
+          else
+            git commit -m "Import BeamBot_Geode_v1.3.1_GitHubActions.zip from LimeWire"
+            git push
+          fi
