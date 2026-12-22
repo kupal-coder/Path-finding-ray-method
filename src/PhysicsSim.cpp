@@ -249,7 +249,43 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                 if ((pressedEdge || holding) && s.lastOrbObjId != static_cast<uint32_t>(obj.id) && playerBox.overlaps(obj.box)) {
                     const float gSign = s.upsideDown ? -1.0f : 1.0f;
                     const float scale = s.isMini ? 0.85f : 1.0f;
-                    s.yVel = (obj.paramF > 0.0f ? obj.paramF : 590.0f) * scale * gSign;
+                    const auto otype = static_cast<OrbType>(obj.paramU8);
+                    switch (otype) {
+                        case OrbType::Blue: {
+                            s.upsideDown = !s.upsideDown;
+                            const float kick = (obj.paramF > 0.0f ? obj.paramF : 260.0f) * scale;
+                            s.yVel = s.upsideDown ? kick : -kick;
+                            break;
+                        }
+                        case OrbType::Green: {
+                            s.upsideDown = !s.upsideDown;
+                            const float kick = (obj.paramF > 0.0f ? obj.paramF : 590.0f) * scale;
+                            s.yVel = s.upsideDown ? kick : -kick;
+                            break;
+                        }
+                        case OrbType::Black: {
+                            const float slam = (obj.paramF < 0.0f ? -obj.paramF : 900.0f);
+                            s.yVel = -slam * gSign;
+                            break;
+                        }
+                        case OrbType::Dash: {
+                            s.yVel = 0.0f;
+                            break;
+                        }
+                        case OrbType::Spider: {
+                            s.upsideDown = !s.upsideDown;
+                            const float snap = (obj.paramF > 0.0f ? obj.paramF : 2400.0f) * scale;
+                            s.yVel = s.upsideDown ? snap : -snap;
+                            break;
+                        }
+                        case OrbType::Yellow:
+                        case OrbType::Pink:
+                        case OrbType::Red:
+                        default: {
+                            s.yVel = (obj.paramF > 0.0f ? obj.paramF : 590.0f) * scale * gSign;
+                            break;
+                        }
+                    }
                     s.onGround = false;
                     s.lastOrbObjId = static_cast<uint32_t>(obj.id);
                 }

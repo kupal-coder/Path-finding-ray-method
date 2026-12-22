@@ -36,6 +36,17 @@ enum class ObjKind : uint8_t {
     JumpOrb
 };
 
+enum class OrbType : uint8_t {
+    Yellow = 0, // upward jump (590)
+    Pink   = 1, // low jump (430)
+    Red    = 2, // high jump (790)
+    Blue   = 3, // gravity flip + gentle kick
+    Green  = 4, // gravity flip + strong jump
+    Black  = 5, // fast slam toward current floor
+    Dash   = 6, // straight horizontal dash
+    Spider = 7  // gravity flip + instant snap
+};
+
 struct AABB {
     float minX = 0.0f;
     float minY = 0.0f;

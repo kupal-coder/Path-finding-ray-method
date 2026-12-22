@@ -57,14 +57,17 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
             break;
         case GameObjectType::YellowJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Yellow);
             lite.paramF = 590.0f;
             break;
         case GameObjectType::PinkJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Pink);
             lite.paramF = 430.0f;
             break;
         case GameObjectType::RedJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Red);
             lite.paramF = 790.0f;
             break;
         case GameObjectType::CubePortal:
@@ -129,6 +132,38 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
             } else if (obj->m_objectID == 1334) {
                 lite.kind = beambot::ObjKind::PortalSpeed;
                 lite.paramF = 576.00f; // 4x
+            } else if (obj->m_objectID == 36) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Yellow);
+                lite.paramF = 590.0f;
+            } else if (obj->m_objectID == 141) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Pink);
+                lite.paramF = 430.0f;
+            } else if (obj->m_objectID == 1333) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Red);
+                lite.paramF = 790.0f;
+            } else if (obj->m_objectID == 84) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Blue);
+                lite.paramF = 260.0f;
+            } else if (obj->m_objectID == 1022) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Green);
+                lite.paramF = 590.0f;
+            } else if (obj->m_objectID == 1330) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Black);
+                lite.paramF = -900.0f;
+            } else if (obj->m_objectID == 1704 || obj->m_objectID == 1751) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Dash);
+                lite.paramF = 0.0f;
+            } else if (obj->m_objectID == 3004) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Spider);
+                lite.paramF = 2400.0f;
             } else {
                 lite.id = -1;
             }
@@ -184,6 +219,10 @@ void BeamBotController::extractLevelFromPlayLayer(PlayLayer* playLayer) {
         if (auto gameObj = static_cast<GameObject*>(obj)) {
             auto lite = classifyObject(gameObj);
             if (lite.id >= 0) {
+                // Assign unique IDs to orbs so chained identical orbs can each trigger
+                if (lite.kind == beambot::ObjKind::JumpOrb) {
+                    lite.id = static_cast<int>(extracted.size()) + 1;
+                }
                 extracted.push_back(lite);
             }
         }
