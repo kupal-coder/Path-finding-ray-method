@@ -196,13 +196,15 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                 break;
             }
             case ObjKind::Solid: {
-                if (!playerBox.overlaps(obj.box)) break;
-
-                // Wave dies on touching solid geometry
                 if (s.mode == GameMode::Wave) {
-                    s.isDead = true;
-                    return;
+                    // GD Wave uses a smaller centered hitbox against solid geometry
+                    if (hazardBox.overlaps(obj.box)) {
+                        s.isDead = true;
+                        return;
+                    }
+                    break;
                 }
+                if (!playerBox.overlaps(obj.box)) break;
 
                 // Vertical landing vs side crash
                 const float penTop = obj.box.maxY - playerBox.minY;

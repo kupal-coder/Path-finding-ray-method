@@ -32,8 +32,12 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
 
     switch (obj->m_objectType) {
         case GameObjectType::Solid:
-        case GameObjectType::Slope:
             lite.kind = beambot::ObjKind::Solid;
+            break;
+        case GameObjectType::Slope:
+            // Skip slopes until diagonal plane collision is modeled;
+            // treating a slope as a full axis-aligned Solid AABB seals Wave corridors.
+            lite.id = -1;
             break;
         case GameObjectType::Hazard:
         case GameObjectType::AnimatedHazard:

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <cstdio>
 
 namespace beambot {
 
@@ -113,6 +114,13 @@ void Pathfinder::startPreCompute(const SimState& startState) {
             m_stats.optimizing = false;
             if (m_stats.solutionFound) {
                 m_stats.statusText = "Ready! " + std::to_string(m_stats.bestClicks) + " clicks (Press Play)";
+            } else if (!m_stopRequested.load() && m_openSet.empty() && m_anchors.empty()) {
+                const float pct = (m_stats.levelEndX > 1.0f)
+                    ? std::min(100.0f, 100.0f * (m_stats.bestProgressX / m_stats.levelEndX))
+                    : 0.0f;
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "No path found (%.1f%%)", pct);
+                m_stats.statusText = buf;
             } else {
                 m_stats.statusText = "Stopped";
             }
@@ -351,15 +359,16 @@ void Pathfinder::runSearchSlice(int tickBudget) {
                     const bool sustain = (cur.state.mode == GameMode::Ship ||
                                           cur.state.mode == GameMode::Wave ||
                                           cur.state.mode == GameMode::Robot);
-                    beamAlive = m_sim.probeBeamDetailed(
-                        cur.state,
-                        true,
-                        sustain,
-                        std::min(horizon, 48),
-                        ticksUsed,
-                        rayPtr,
-                        (cur.state.mode == GameMode::Ship || cur.state.mode == GameMode::Wave) ? 16 : -1
-                    ).survived;
+                    if (cur.state.mode == GameMode::Wave || cur.state.mode == GameMode::Ship) {
+                        const int shortH = (cur.state.mode == GameMode::Wave) ? 6 : 12;
+                        beamAlive = m_sim.probeBeamDetailed(
+                            cur.state, true, true, shortH, ticksUsed, rayPtr, -1
+                        ).survived;
+                    } else {
+                        beamAlive = m_sim.probeBeamDetailed(
+                            cur.state, true, sustain, std::min(horizon, 48), ticksUsed, rayPtr, -1
+                        ).survived;
+                    }
                 }
 
                 if (rayPtr && !rayPtr->points.empty()) {
