@@ -175,9 +175,6 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
     const float ceilingY = 1400.0f - s.halfH;
 
     s.onGround = false;
-    s.dBlockActive = false;
-    s.hBlockActive = false;
-    s.jBlockActive = false;
 
     // Default floor
     if (s.y <= prevGroundY) {
@@ -198,6 +195,9 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
 
     m_grid.queryXRange(playerBox.minX - 2.0f, playerBox.maxX + 2.0f, m_queryScratch);
 
+    s.dBlockActive = false;
+    s.hBlockActive = false;
+    s.jBlockActive = false;
     for (uint32_t idx : m_queryScratch) {
         const GameObjectLite& obj = m_grid.objects()[idx];
         if (obj.kind == ObjKind::SpecialBlock && playerBox.overlaps(obj.box)) {
@@ -208,6 +208,25 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
             else if (mod == BlockMod::SBlock) s.dashing = false;
         }
     }
+
+    auto snapToSurface = [&](bool up) {
+        const float targetFloor = 90.0f + s.halfH;
+        const float targetCeil  = 1400.0f - s.halfH;
+        float bestY = up ? targetCeil : targetFloor;
+        for (uint32_t si : m_queryScratch) {
+            const GameObjectLite& so = m_grid.objects()[si];
+            if (so.kind != ObjKind::Solid) continue;
+            if (playerBox.maxX <= so.box.minX + 1.0f || playerBox.minX >= so.box.maxX - 1.0f) continue;
+            if (up && so.box.minY >= s.y && so.box.minY - s.halfH < bestY) {
+                bestY = so.box.minY - s.halfH;
+            } else if (!up && so.box.maxY <= s.y && so.box.maxY + s.halfH > bestY) {
+                bestY = so.box.maxY + s.halfH;
+            }
+        }
+        s.y = bestY;
+        s.yVel = 0.0f;
+        s.onGround = true;
+    };
 
     for (uint32_t idx : m_queryScratch) {
         const GameObjectLite& obj = m_grid.objects()[idx];
@@ -284,8 +303,9 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                     } else if (ptype == PadType::Spider) {
                         if (s.lastPadObjId != static_cast<uint32_t>(obj.id)) {
                             s.upsideDown = !s.upsideDown;
-                            s.yVel = s.upsideDown ? (2400.0f * scale) : (-2400.0f * scale);
+                            snapToSurface(s.upsideDown);
                             s.lastPadObjId = static_cast<uint32_t>(obj.id);
+                            continue;
                         }
                     } else {
                         const float gSign = s.upsideDown ? -1.0f : 1.0f;
@@ -325,8 +345,7 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                         }
                         case OrbType::Spider: {
                             s.upsideDown = !s.upsideDown;
-                            const float snap = (obj.paramF > 0.0f ? obj.paramF : 2400.0f) * scale;
-                            s.yVel = s.upsideDown ? snap : -snap;
+                            snapToSurface(s.upsideDown);
                             break;
                         }
                         case OrbType::Yellow:
