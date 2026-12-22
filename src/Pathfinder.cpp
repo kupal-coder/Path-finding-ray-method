@@ -2,8 +2,27 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <cstdio>
 
 namespace beambot {
+
+namespace {
+bool hasOrbNearby(const SimState& s, const SpatialGrid& grid) {
+    std::vector<uint32_t> hits;
+    const AABB pbox = s.getAABB();
+    AABB probe{ pbox.minX - 4.0f, pbox.minY - 4.0f, pbox.maxX + 6.0f, pbox.maxY + 4.0f };
+    grid.queryXRange(probe.minX, probe.maxX, hits);
+    for (uint32_t idx : hits) {
+        const auto& o = grid.objects()[idx];
+        if (o.kind == ObjKind::JumpOrb &&
+            static_cast<uint32_t>(o.id) != s.lastOrbObjId &&
+            probe.overlaps(o.box)) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
 
 Pathfinder::Pathfinder(const SpatialGrid& grid)
     : m_grid(grid), m_sim(grid), m_rateWindowStart(std::chrono::steady_clock::now()) {}
@@ -32,7 +51,8 @@ StateKey Pathfinder::makeKey(const SimState& s) const noexcept {
               (s.upsideDown ? 2u : 0u) |
               ((static_cast<uint8_t>(s.mode) & 0x7u) << 2) |
               (s.isMini ? 32u : 0u) |
-              (s.ship22Physics ? 64u : 0u);
+              (s.ship22Physics ? 64u : 0u) |
+              (s.dashing ? 128u : 0u);
     return k;
 }
 
@@ -53,6 +73,7 @@ void Pathfinder::reset(const SimState& startState) {
     m_bestGoalNode = -1;
     m_bestGoalClicks = std::numeric_limits<uint32_t>::max();
     m_consecutiveDeadTicks = 0;
+    m_robotTargetHold = 0;
     m_rateTicksAccum = 0;
     m_rateWindowStart = std::chrono::steady_clock::now();
 
@@ -89,7 +110,6 @@ void Pathfinder::startPreCompute(const SimState& startState) {
 
     m_workerThread = std::thread([this]() {
         while (!m_stopRequested.load()) {
-            // Run aggressive chunks on background thread so Pre-Compute easily exceeds 2,400 TPS
             runSearchSlice(2400);
 
             SolverConfig cfgCopy;
@@ -113,7 +133,14 @@ void Pathfinder::startPreCompute(const SimState& startState) {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stats.optimizing = false;
             if (m_stats.solutionFound) {
-                m_stats.statusText = "Solved (" + std::to_string(m_stats.bestClicks) + " clicks)";
+                m_stats.statusText = "Ready! " + std::to_string(m_stats.bestClicks) + " clicks (Press Play)";
+            } else if (!m_stopRequested.load() && m_openSet.empty() && m_anchors.empty()) {
+                const float pct = (m_stats.levelEndX > 1.0f)
+                    ? std::min(100.0f, 100.0f * (m_stats.bestProgressX / m_stats.levelEndX))
+                    : 0.0f;
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "No path found (%.1f%%)", pct);
+                m_stats.statusText = buf;
             } else {
                 m_stats.statusText = "Stopped";
             }
@@ -133,29 +160,29 @@ void Pathfinder::stopPreCompute() {
 void Pathfinder::reconstructScheduleLocked(int32_t goalNode) {
     if (goalNode < 0 || goalNode >= static_cast<int32_t>(m_arena.size())) return;
 
-    std::vector<std::pair<uint32_t, bool>> raw;
+    struct RawEv { uint32_t tick; bool hold; float x; };
+    std::vector<RawEv> raw;
     int32_t cur = goalNode;
     while (cur >= 0) {
         const auto& n = m_arena[cur];
-        raw.emplace_back(n.state.tick, n.inputHold);
+        // Record X right before this step executed so playback triggers on the exact position
+        const float triggerX = std::max(0.0f, n.state.x - n.state.speed * kSimDt);
+        raw.push_back({ n.state.tick, n.inputHold, triggerX });
         cur = n.parent;
     }
     std::reverse(raw.begin(), raw.end());
 
-    // Compress into transition events (press / release)
     m_bestSchedule.clear();
     bool prevHold = false;
-    for (const auto& [tick, hold] : raw) {
-        if (hold != prevHold) {
-            m_bestSchedule.push_back({ tick, hold });
-            prevHold = hold;
+    for (const auto& r : raw) {
+        if (r.hold != prevHold) {
+            m_bestSchedule.push_back({ r.tick, r.hold, r.x });
+            prevHold = r.hold;
         }
     }
 }
 
 bool Pathfinder::performRollbackLocked(SimState* outSafeState) {
-    // Walk back through saved known-safe anchors and re-branch from the newest anchor
-    // that still has an unexplored input alternative.
     while (!m_anchors.empty()) {
         SafeAnchor& anchor = m_anchors.back();
         if (anchor.nodeIndex < 0 || anchor.nodeIndex >= static_cast<int32_t>(m_arena.size())) {
@@ -218,7 +245,6 @@ bool Pathfinder::performRollbackLocked(SimState* outSafeState) {
             return true;
         }
 
-        // Anchor exhausted; step further back
         m_anchors.pop_back();
     }
     return false;
@@ -240,25 +266,22 @@ void Pathfinder::runSearchSlice(int tickBudget) {
     if (tickBudget <= 0) return;
 
     uint64_t ticksUsed = 0;
-    const int horizon = std::max(8, m_cfg.beamHorizonTicks);
+    const int horizon = std::max(24, m_cfg.beamHorizonTicks);
     const int rollbackLimit = std::max(30, m_cfg.rollbackWindowTicks);
 
     while (ticksUsed < static_cast<uint64_t>(tickBudget)) {
         while (m_openSet.empty()) {
-            // Try rolling back to the latest known-safe anchor
             if (!performRollbackLocked(nullptr)) {
                 break;
             }
         }
         if (m_openSet.empty()) break;
 
-        // Pop best A* state: f(n) = clicks * clickWeight + remainingDist / levelEndX
         const int32_t curIdx = m_openSet.top().nodeIndex;
         m_openSet.pop();
         if (curIdx < 0 || curIdx >= static_cast<int32_t>(m_arena.size())) continue;
         const SearchNode cur = m_arena[curIdx];
 
-        // Prune branches that already cannot beat our best solved click count
         if (m_bestGoalNode >= 0 && cur.clicks >= m_bestGoalClicks) {
             continue;
         }
@@ -270,7 +293,6 @@ void Pathfinder::runSearchSlice(int tickBudget) {
 
         m_stats.nodesExpanded++;
 
-        // Save periodic known-safe anchor for rollback backtracking
         if (cur.state.tick > 0 &&
             (cur.state.tick % static_cast<uint32_t>(std::max(15, m_cfg.anchorIntervalTicks))) == 0) {
             if (m_anchors.empty() || m_anchors.back().tick < cur.state.tick) {
@@ -282,7 +304,6 @@ void Pathfinder::runSearchSlice(int tickBudget) {
             }
         }
 
-        // Goal check
         if (cur.state.reachedGoal) {
             if (cur.clicks < m_bestGoalClicks) {
                 m_bestGoalClicks = cur.clicks;
@@ -290,7 +311,7 @@ void Pathfinder::runSearchSlice(int tickBudget) {
                 m_stats.solutionFound = true;
                 m_stats.bestClicks = cur.clicks;
                 reconstructScheduleLocked(curIdx);
-                m_stats.statusText = "Solved: " + std::to_string(cur.clicks) + " clicks";
+                m_stats.statusText = "Ready! " + std::to_string(cur.clicks) + " clicks (Press Play)";
             }
             if (!m_cfg.continuousOptimize) break;
             continue;
@@ -298,36 +319,29 @@ void Pathfinder::runSearchSlice(int tickBudget) {
 
         bool anyAlive = false;
 
-        // Physics-aware branch pruning: in discrete modes (Cube/Ball/Spider),
-        // clicking mid-air without an orb does nothing. Only branch `true` when
-        // on ground, already holding in a hold mode, or in an air-jump mode (Ship/UFO/Wave/Robot/Swing).
         const bool airHoldMode = (cur.state.mode == GameMode::Ship ||
                                   cur.state.mode == GameMode::Wave ||
                                   cur.state.mode == GameMode::UFO ||
                                   cur.state.mode == GameMode::Swing);
         const bool robotHoldActive = (cur.state.mode == GameMode::Robot && cur.state.robotHoldTicks > 0 && cur.state.robotHoldTicks < 60);
-        const bool allowHold = airHoldMode || cur.state.onGround || robotHoldActive;
+        const bool orbInRange = !airHoldMode && hasOrbNearby(cur.state, m_grid);
+        const bool allowHold = airHoldMode || cur.state.onGround || robotHoldActive || orbInRange;
 
-        // Beam-guided click suppression: in discrete ground modes (Cube/Ball/Spider),
-        // never spam useless clicks on flat empty ground where the longer no-click beam
-        // is completely clear! Only branch `click=true` when danger is ahead within the beam horizon.
         bool dangerAhead = true;
         if (!airHoldMode && cur.state.onGround) {
             dangerAhead = !m_sim.probeBeam(
                 cur.state,
                 false,
                 false,
-                std::max(horizon, 72),
+                std::max(horizon, 96),
                 ticksUsed,
                 nullptr
             );
         }
 
-        // Evaluate 0-cost branch FIRST (release if released, or continue holding),
-        // then 1-cost branch (start a new click press).
         const bool order[2] = { false, true };
         for (bool wantHold : order) {
-            if (wantHold && (!allowHold || !dangerAhead)) {
+            if (wantHold && (!allowHold || (!dangerAhead && !orbInRange))) {
                 continue;
             }
             const uint32_t clickCost = (wantHold && !cur.state.isHolding) ? 1u : 0u;
@@ -337,21 +351,49 @@ void Pathfinder::runSearchSlice(int tickBudget) {
                 continue;
             }
 
-            // Invisible beam check:
-            // - For CLICK branches: project forward to prune guaranteed death clicks immediately.
-            // - For NO-CLICK branches: allow walking closer to a hazard (only 1-tick death check)
-            //   so late 1-frame (240 TPS) jump windows are NEVER prematurely pruned!
             if (wantHold) {
                 BeamRay ray;
                 BeamRay* rayPtr = (m_cfg.showDebugBeam && m_recentRays.size() < 6) ? &ray : nullptr;
-                bool beamAlive = m_sim.probeBeam(
-                    cur.state,
-                    true,
-                    (cur.state.mode == GameMode::Ship || cur.state.mode == GameMode::Wave || cur.state.mode == GameMode::Robot),
-                    std::min(horizon, 24),
-                    ticksUsed,
-                    rayPtr
-                );
+                bool beamAlive = false;
+
+                if (!airHoldMode && cur.state.onGround) {
+                    const int maxFlight = (cur.state.mode == GameMode::Ball || cur.state.mode == GameMode::Spider) ? 480 : 240;
+                    BeamResult jumpRes = m_sim.probeJumpToLanding(
+                        cur.state,
+                        1,
+                        maxFlight,
+                        18,
+                        ticksUsed,
+                        rayPtr
+                    );
+                    beamAlive = jumpRes.survived;
+
+                    if (!beamAlive && cur.state.mode == GameMode::Robot) {
+                        BeamResult holdRes = m_sim.probeJumpToLanding(
+                            cur.state,
+                            30,
+                            maxFlight,
+                            18,
+                            ticksUsed,
+                            nullptr
+                        );
+                        beamAlive = holdRes.survived;
+                    }
+                } else {
+                    const bool sustain = (cur.state.mode == GameMode::Ship ||
+                                          cur.state.mode == GameMode::Wave ||
+                                          cur.state.mode == GameMode::Robot);
+                    if (cur.state.mode == GameMode::Wave || cur.state.mode == GameMode::Ship) {
+                        const int shortH = (cur.state.mode == GameMode::Wave) ? 6 : 12;
+                        beamAlive = m_sim.probeBeamDetailed(
+                            cur.state, true, true, shortH, ticksUsed, rayPtr, -1
+                        ).survived;
+                    } else {
+                        beamAlive = m_sim.probeBeamDetailed(
+                            cur.state, true, sustain, std::min(horizon, 48), ticksUsed, rayPtr, -1
+                        ).survived;
+                    }
+                }
 
                 if (rayPtr && !rayPtr->points.empty()) {
                     m_recentRays.push_back(std::move(*rayPtr));
@@ -363,7 +405,6 @@ void Pathfinder::runSearchSlice(int tickBudget) {
                 }
             }
 
-            // Exact tick step (with 4-tick macro-step for Ship to prevent 240 TPS micro-jitter explosion)
             SimState nextState = cur.state;
             int subSteps = 1;
             if (cur.state.mode == GameMode::Ship) subSteps = 8;
@@ -405,8 +446,6 @@ void Pathfinder::runSearchSlice(int tickBudget) {
             int32_t nextIdx = static_cast<int32_t>(m_arena.size());
             m_arena.push_back(nextNode);
 
-            // A* open-set push: guides search straight toward known levelEndX
-            // while still penalizing extra clicks so equal-progress paths pick fewer clicks.
             const float invEnd = 1.0f / std::max(1.0f, m_grid.levelEndX());
             const float remH = std::max(0.0f, m_grid.levelEndX() - nextState.x) * invEnd;
             float clickWeight = 0.08f;
@@ -431,7 +470,6 @@ void Pathfinder::runSearchSlice(int tickBudget) {
             m_deadBranches.insert(makeKey(cur.state));
             ++m_consecutiveDeadTicks;
 
-            // If all 240 ticks (1 full second) fail, roll back to a known-safe anchor
             if (m_consecutiveDeadTicks >= static_cast<uint32_t>(rollbackLimit)) {
                 performRollbackLocked(nullptr);
             }
@@ -455,64 +493,417 @@ bool Pathfinder::liveStep(
     outTriggerRollback = false;
     outDebugRays.clear();
 
-    // Advance background/min-click search slice within this frame's budget
-    runSearchSlice(tickBudget);
+    if (tickBudget > 0) {
+        runSearchSlice(tickBudget);
+    }
 
     std::lock_guard<std::mutex> lock(m_mutex);
     uint64_t liveProbeTicks = 0;
+    const int baseHorizon = std::max(48, m_cfg.beamHorizonTicks);
+    const bool airHoldMode = (liveState.mode == GameMode::Ship ||
+                              liveState.mode == GameMode::Wave ||
+                              liveState.mode == GameMode::UFO ||
+                              liveState.mode == GameMode::Swing);
 
-    // 1. Shoot invisible NO-CLICK beam first (cost = 0 clicks -> always preferred if alive!)
-    BeamRay noClickRay;
-    const bool noClickAlive = m_sim.probeBeam(
-        liveState,
-        false,
-        false,
-        m_cfg.beamHorizonTicks,
-        liveProbeTicks,
-        m_cfg.showDebugBeam ? &noClickRay : nullptr
-    );
+    // -------------------------------------------------------------------------
+    // DISCRETE GROUND MODES (Cube, Ball, Spider, Robot)
+    // Every tick:
+    //  1. Ray-simulate NOT clicking forward.
+    //  2. If NOT clicking survives, do NOT click (keep re-checking next tick).
+    //  3. If NOT clicking dies ahead, ray-simulate JUMPING all the way until
+    //     landing + post-landing safety buffer (18 ticks).
+    //     - If jumping and landing dies -> do NOT jump! (Keep checking next tick.)
+    //     - If jumping and landing survives -> FIRE JUMP!
+    // -------------------------------------------------------------------------
+    if (!airHoldMode) {
+        if (!liveState.onGround) {
+            // Proactively probe mid-air JumpOrbs (Yellow/Pink/Red/Blue/Green/Black/Dash/Spider)
+            if (hasOrbNearby(liveState, m_grid)) {
+                BeamRay skipRay, orbRay;
+                const int orbHorizon = 180;
+                BeamResult skipRes = m_sim.probeBeamDetailed(
+                    liveState, false, false, orbHorizon, liveProbeTicks,
+                    m_cfg.showDebugBeam ? &skipRay : nullptr
+                );
+                if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(skipRay));
+                if (skipRes.survived) {
+                    outHold = false;
+                    m_consecutiveDeadTicks = 0;
+                    m_stats.ticksSimulated += liveProbeTicks;
+                    updateRateStatsLocked(liveProbeTicks);
+                    return true;
+                }
+                const int maxOrbFlight = 480;
+                BeamResult orbRes = m_sim.probeJumpToLanding(
+                    liveState, 1, maxOrbFlight, 24, liveProbeTicks,
+                    m_cfg.showDebugBeam ? &orbRay : nullptr
+                );
+                if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(orbRay));
+                m_stats.ticksSimulated += liveProbeTicks;
+                updateRateStatsLocked(liveProbeTicks);
+                if (orbRes.survived || (skipRes.ticksSurvived <= 4 && orbRes.ticksSurvived > skipRes.ticksSurvived)) {
+                    outHold = !liveState.isHolding; // fresh edge click if already holding
+                    m_consecutiveDeadTicks = 0;
+                    return true;
+                }
+            }
+            if (liveState.mode == GameMode::Robot && liveState.robotHoldTicks > 0 && liveState.isHolding) {
+                if (m_robotTargetHold > 0) {
+                    outHold = (liveState.robotHoldTicks < m_robotTargetHold);
+                    m_consecutiveDeadTicks = 0;
+                    m_stats.ticksSimulated += liveProbeTicks;
+                    updateRateStatsLocked(liveProbeTicks);
+                    return true;
+                }
+                // Check full arc to landing before releasing Robot hold!
+                BeamRay releaseRay, holdRay;
+                const int fullHorizon = 180;
+                BeamResult relRes = m_sim.probeBeamDetailed(
+                    liveState, false, false, fullHorizon, liveProbeTicks,
+                    m_cfg.showDebugBeam ? &releaseRay : nullptr
+                );
+                if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(releaseRay));
+                if (relRes.survived) {
+                    outHold = false;
+                    m_consecutiveDeadTicks = 0;
+                } else {
+                    BeamResult hRes = m_sim.probeBeamDetailed(
+                        liveState, true, true, fullHorizon, liveProbeTicks,
+                        m_cfg.showDebugBeam ? &holdRay : nullptr, 24
+                    );
+                    if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(holdRay));
+                    outHold = hRes.survived || (hRes.ticksSurvived > relRes.ticksSurvived);
+                }
+            } else {
+                outHold = false;
+            }
+            m_stats.ticksSimulated += liveProbeTicks;
+            updateRateStatsLocked(liveProbeTicks);
+            return true;
+        }
 
-    if (m_cfg.showDebugBeam) {
-        outDebugRays.push_back(std::move(noClickRay));
-    }
+        // Grounded: check NO-CLICK ray first (0 clicks)
+        BeamRay noClickRay;
+        const int noClickHorizon = std::max(baseHorizon, 120);
+        BeamResult noClickRes = m_sim.probeBeamDetailed(
+            liveState, false, false, noClickHorizon, liveProbeTicks,
+            m_cfg.showDebugBeam ? &noClickRay : nullptr
+        );
+        if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(noClickRay));
 
-    if (noClickAlive) {
-        outHold = false;
-        m_consecutiveDeadTicks = 0;
+        if (noClickRes.survived) {
+            outHold = false;
+            m_consecutiveDeadTicks = 0;
+            m_stats.ticksSimulated += liveProbeTicks;
+            updateRateStatsLocked(liveProbeTicks);
+            return true;
+        }
+
+        // NO-CLICK dies ahead -> ray-simulate JUMP all the way until LANDING + buffer!
+        const int maxFlightTicks = (liveState.mode == GameMode::Ball || liveState.mode == GameMode::Spider) ? 480 : 240;
+        const int postLandBuffer = 24;
+        BeamRay jumpRay;
+        BeamResult jumpRes = m_sim.probeJumpToLanding(
+            liveState,
+            1,
+            maxFlightTicks,
+            postLandBuffer,
+            liveProbeTicks,
+            m_cfg.showDebugBeam ? &jumpRay : nullptr
+        );
+
+        int chosenRobotHold = 1;
+        if (!jumpRes.survived && liveState.mode == GameMode::Robot) {
+            const int robotHolds[4] = { 14, 28, 44, 60 };
+            for (int rh : robotHolds) {
+                BeamRay holdJumpRay;
+                BeamResult holdJumpRes = m_sim.probeJumpToLanding(
+                    liveState,
+                    rh,
+                    maxFlightTicks,
+                    postLandBuffer,
+                    liveProbeTicks,
+                    m_cfg.showDebugBeam ? &holdJumpRay : nullptr
+                );
+                if (holdJumpRes.survived || holdJumpRes.ticksSurvived > jumpRes.ticksSurvived) {
+                    jumpRes = holdJumpRes;
+                    jumpRay = std::move(holdJumpRay);
+                    chosenRobotHold = rh;
+                }
+                if (jumpRes.survived) break;
+            }
+        }
+
+        if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(jumpRay));
+
         m_stats.ticksSimulated += liveProbeTicks;
         updateRateStatsLocked(liveProbeTicks);
-        return true;
+
+        if (jumpRes.survived) {
+            if (liveState.mode == GameMode::Robot) m_robotTargetHold = static_cast<uint32_t>(chosenRobotHold);
+            outHold = true;
+            m_consecutiveDeadTicks = 0;
+            return true;
+        }
+
+        if (noClickRes.ticksSurvived <= 3 && jumpRes.ticksSurvived > noClickRes.ticksSurvived) {
+            outHold = true;
+            m_consecutiveDeadTicks = 0;
+            return true;
+        }
+
+        // Portal-transition escape: if a mode/gravity portal is ahead and jumping/flipping
+        // buys significantly more survival time toward the portal corridor, take it.
+        if (jumpRes.ticksSurvived > noClickRes.ticksSurvived + 18) {
+            std::vector<uint32_t> ahead;
+            m_grid.queryXRange(liveState.x, std::max(noClickRes.endX, jumpRes.endX), ahead);
+            for (uint32_t idx : ahead) {
+                const auto kind = m_grid.objects()[idx].kind;
+                if (kind == ObjKind::PortalMode || kind == ObjKind::PortalGravity) {
+                    outHold = true;
+                    m_consecutiveDeadTicks = 0;
+                    return true;
+                }
+            }
+        }
+
+        outHold = false;
+        m_stats.beamsPruned += 1;
+        ++m_consecutiveDeadTicks;
+
+        if (m_consecutiveDeadTicks >= static_cast<uint32_t>(std::max(30, m_cfg.rollbackWindowTicks))) {
+            if (performRollbackLocked(&outSafeRollbackState)) {
+                outTriggerRollback = true;
+            }
+        }
+        return false;
     }
 
-    // 2. No-click dies within beam horizon -> shoot invisible CLICK beam
-    BeamRay clickRay;
-    const bool sustain = (liveState.mode == GameMode::Ship ||
-                          liveState.mode == GameMode::Wave ||
-                          liveState.mode == GameMode::Robot);
-    const bool clickAlive = m_sim.probeBeam(
-        liveState,
-        true,
-        sustain,
-        m_cfg.beamHorizonTicks,
-        liveProbeTicks,
-        m_cfg.showDebugBeam ? &clickRay : nullptr
+    // -------------------------------------------------------------------------
+    // AIR / CONTINUOUS MODES (Ship, Wave, UFO, Swing) — Corridor-Centering MPC
+    // Never hug the floor/ceiling waiting to die! Ray-simulate both no-click and
+    // click branches ahead, maximize survival first, then steer smoothly toward
+    // the midpoint of the upcoming safe corridor.
+    // -------------------------------------------------------------------------
+    int airHorizon = std::max(baseHorizon, 120);
+    if (liveState.mode == GameMode::Ship || liveState.mode == GameMode::Swing) {
+        airHorizon = std::max(baseHorizon, 240);
+    } else if (liveState.mode == GameMode::UFO) {
+        airHorizon = std::max(baseHorizon, 300);
+    } else if (liveState.mode == GameMode::Wave) {
+        airHorizon = std::max(baseHorizon, 144);
+    }
+
+    // Find the upcoming safe corridor midpoint from local SpatialGrid hazards
+    std::vector<uint32_t> nearObjs;
+    const float lookDist = liveState.speed * (static_cast<float>(airHorizon + 180) * kSimDt);
+    m_grid.queryXRange(liveState.x - 10.0f, liveState.x + lookDist, nearObjs);
+
+    float targetY = 745.0f; // default safe mid-arena altitude
+    bool foundGap = false;
+    float bestX = 1e30f;
+    float gapLo = 90.0f + liveState.halfH;
+    float gapHi = 1400.0f - liveState.halfH;
+    for (uint32_t idx : nearObjs) {
+        const auto& o = m_grid.objects()[idx];
+        if (o.kind != ObjKind::Hazard) continue;
+        if (o.box.maxX < liveState.x) continue;
+        if (o.box.minX < bestX - 10.0f) {
+            bestX = o.box.minX;
+            gapLo = 90.0f + liveState.halfH;
+            gapHi = 1400.0f - liveState.halfH;
+            foundGap = true;
+        }
+        if (std::fabs(o.box.minX - bestX) <= 10.0f) {
+            if (o.box.minY <= 110.0f) gapLo = std::max(gapLo, o.box.maxY);
+            if (o.box.maxY >= 1380.0f) gapHi = std::min(gapHi, o.box.minY);
+        }
+    }
+    if (foundGap && gapHi > gapLo + 20.0f) {
+        targetY = 0.5f * (gapLo + gapHi);
+    } else {
+        targetY = std::clamp(liveState.y, 260.0f, 1200.0f);
+    }
+
+    // Score a candidate trajectory: survival dominates, then corridor centering + damping
+    auto scoreRay = [&](const BeamResult& r, bool isHold) -> float {
+        float s = r.survived ? 100000.0f : static_cast<float>(r.ticksSurvived) * 200.0f;
+        const float distToCenter = std::fabs(r.endY - targetY);
+        s -= distToCenter * 1.5f;
+        // Slight preference for releasing when scores tie (saves clicks)
+        if (!isHold) s += 16.0f;
+        return s;
+    };
+
+    const bool isHoldFlight = (liveState.mode == GameMode::Ship || liveState.mode == GameMode::Wave);
+
+    BeamRay noClickRay;
+    BeamResult noClickRes = m_sim.probeBeamDetailed(
+        liveState, false, false, airHorizon, liveProbeTicks,
+        m_cfg.showDebugBeam ? &noClickRay : nullptr
     );
+    if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(noClickRay));
 
-    if (m_cfg.showDebugBeam) {
-        outDebugRays.push_back(std::move(clickRay));
+    // Wait-Then-Act MPC: if pure coasting dies late, also check releasing for 16 ticks
+    // and THEN tapping/holding. Prevents premature hops/climbs into upper pillar lips!
+    if (!noClickRes.survived && noClickRes.ticksSurvived >= 20) {
+        const int delays[3] = { 16, 36, 60 };
+        const bool isHoldFlightD = (liveState.mode == GameMode::Ship || liveState.mode == GameMode::Wave);
+        for (int delay : delays) {
+            if (noClickRes.survived) break;
+            if (delay >= noClickRes.ticksSurvived - 4) break;
+            SimState delayed = liveState;
+            bool dAlive = true;
+            int dTicks = 0;
+            for (int i = 0; i < delay; ++i) {
+                if (!m_sim.step(delayed, false)) { dAlive = false; dTicks = i + 1; break; }
+                ++liveProbeTicks; dTicks = i + 1;
+                if (delayed.reachedGoal) break;
+            }
+            if (dAlive && !delayed.reachedGoal) {
+                delayed.isHolding = false;
+                const int remH = std::max(24, airHorizon - dTicks);
+                if (liveState.mode == GameMode::UFO) {
+                    const int dCads[3] = { 1, 22, 36 };
+                    for (int dc : dCads) {
+                        SimState dsim = delayed;
+                        BeamResult dRes;
+                        dRes.survived = true;
+                        dRes.endX = dsim.x; dRes.endY = dsim.y;
+                        for (int k = 0; k < remH; ++k) {
+                            const bool dh = (dc == 1) ? (k == 0) : ((k % dc) == 0);
+                            if (!m_sim.step(dsim, dh)) {
+                                dRes.survived = false;
+                                dRes.ticksSurvived = k + 1;
+                                break;
+                            }
+                            ++liveProbeTicks;
+                            dRes.ticksSurvived = k + 1;
+                            dRes.endX = dsim.x; dRes.endY = dsim.y;
+                            if (dsim.reachedGoal) break;
+                        }
+                        dRes.ticksSurvived += dTicks;
+                        if (scoreRay(dRes, false) > scoreRay(noClickRes, false)) {
+                            noClickRes = dRes;
+                        }
+                        if (noClickRes.survived) break;
+                    }
+                } else {
+                    BeamResult dRes = m_sim.probeBeamDetailed(
+                        delayed, true, isHoldFlightD, remH, liveProbeTicks, nullptr,
+                        isHoldFlightD ? 20 : 1
+                    );
+                    dRes.ticksSurvived += dTicks;
+                    if (scoreRay(dRes, false) > scoreRay(noClickRes, false)) {
+                        noClickRes = dRes;
+                    }
+                }
+            }
+        }
     }
+
+    SimState clickStart = liveState;
+    if (liveState.mode == GameMode::UFO || liveState.mode == GameMode::Swing) {
+        clickStart.isHolding = false;
+    }
+
+    BeamRay clickRay;
+    BeamResult clickRes;
+    bool clickReady = false;
+
+    if (isHoldFlight) {
+        const int evalHorizon = (liveState.mode == GameMode::Wave) ? 36 : 48;
+        // Compare short immediate hold vs release for MPC steering, verified against airHorizon
+        const int pulses[3] = { 12, 28, -1 };
+        for (int p : pulses) {
+            BeamRay candRay;
+            BeamResult candRes = m_sim.probeBeamDetailed(
+                clickStart,
+                true,
+                (p < 0),
+                airHorizon,
+                liveProbeTicks,
+                (!clickReady && m_cfg.showDebugBeam) ? &candRay : nullptr,
+                p
+            );
+            if (!clickReady || scoreRay(candRes, true) > scoreRay(clickRes, true)) {
+                clickRes = candRes;
+                if (m_cfg.showDebugBeam && !clickReady) clickRay = std::move(candRay);
+                clickReady = true;
+            }
+        }
+        (void)evalHorizon;
+    } else if (liveState.mode == GameMode::UFO) {
+        // Check tap now vs multi-hop cadence vs release
+        const int cadences[4] = { 1, 36, 22, 12 };
+        for (int cad : cadences) {
+            SimState sim = clickStart;
+            BeamResult candRes;
+            candRes.survived = true;
+            candRes.endX = sim.x;
+            candRes.endY = sim.y;
+            for (int i = 0; i < airHorizon; ++i) {
+                const bool h = (cad == 1) ? (i == 0) : ((i % cad) == 0);
+                if (!m_sim.step(sim, h)) {
+                    candRes.survived = false;
+                    candRes.ticksSurvived = i + 1;
+                    break;
+                }
+                ++liveProbeTicks;
+                candRes.ticksSurvived = i + 1;
+                candRes.endX = sim.x;
+                candRes.endY = sim.y;
+                if (sim.reachedGoal) break;
+            }
+            if (!clickReady || scoreRay(candRes, true) > scoreRay(clickRes, true)) {
+                clickRes = candRes;
+                clickReady = true;
+            }
+        }
+        if (m_cfg.showDebugBeam) {
+            clickRay.alive = clickRes.survived;
+            clickRay.isClickBranch = true;
+            clickRay.points.emplace_back(liveState.x, liveState.y);
+            clickRay.points.emplace_back(clickRes.endX, clickRes.endY);
+        }
+    } else {
+        // Swing: test flipping gravity now (1-tick press)
+        clickRes = m_sim.probeBeamDetailed(
+            clickStart,
+            true,
+            false,
+            airHorizon,
+            liveProbeTicks,
+            m_cfg.showDebugBeam ? &clickRay : nullptr,
+            1
+        );
+        clickReady = true;
+    }
+
+    if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(clickRay));
 
     m_stats.ticksSimulated += liveProbeTicks;
     updateRateStatsLocked(liveProbeTicks);
 
-    if (clickAlive) {
-        outHold = true;
+    // Choose the higher-scoring action (survival first, then corridor centering!)
+    const bool wantClick = (scoreRay(clickRes, true) > scoreRay(noClickRes, false));
+
+    if (wantClick) {
+        if (!isHoldFlight && liveState.isHolding) {
+            outHold = false; // release for 1 tick to re-arm discrete edge
+        } else {
+            outHold = true;
+        }
         m_consecutiveDeadTicks = 0;
         return true;
     }
 
-    // 3. Both beams died on this tick -> increment dead-tick counter.
-    // Don't fire the click on this tick; test next tick until alive or 240-tick rollback triggers!
+    if (noClickRes.survived) {
+        outHold = false;
+        m_consecutiveDeadTicks = 0;
+        return true;
+    }
+
     outHold = false;
     m_stats.beamsPruned += 2;
     ++m_consecutiveDeadTicks;
@@ -522,7 +913,6 @@ bool Pathfinder::liveStep(
             outTriggerRollback = true;
         }
     }
-
     return false;
 }
 

@@ -29,11 +29,11 @@ void drawBeamRays(CCDrawNode* node, const std::vector<beambot::BeamRay>& rays) {
 
         ccColor4F col;
         if (!ray.alive) {
-            col = { 1.0f, 0.22f, 0.22f, 0.65f }; // Red = dead/pruned beam
+            col = { 1.0f, 0.22f, 0.22f, 0.65f }; // Red = dead/pruned jump or no-click ray
         } else if (ray.isClickBranch) {
-            col = { 0.15f, 0.90f, 1.0f, 0.85f }; // Cyan = alive click beam
+            col = { 0.15f, 0.90f, 1.0f, 0.85f }; // Cyan = safe jump ray (lands alive!)
         } else {
-            col = { 0.20f, 1.0f, 0.35f, 0.75f }; // Green = alive no-click (0 cost!)
+            col = { 0.20f, 1.0f, 0.35f, 0.75f }; // Green = safe no-click ray (0 cost!)
         }
 
         for (size_t i = 1; i < ray.points.size(); ++i) {
@@ -110,13 +110,14 @@ class $modify(BeamPlayLayer, PlayLayer) {
         std::vector<beambot::BeamRay> m_lastRays;
     };
 
-    bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, useReplay, dontCreateObjects)) return false;
+    bool init(GJGameLevel* level, bool dontCreateObjects) {
+        if (!PlayLayer::init(level, dontCreateObjects)) return false;
 
         auto& ctrl = BeamBotController::get();
         ctrl.extractLevelFromPlayLayer(this);
         ctrl.m_currentTick = 0;
         ctrl.m_isBotHolding = false;
+        ctrl.m_playingPreCompute = false;
 
         auto startState = ctrl.makeStartState(this);
         auto cfg = ctrl.loadConfigFromSettings();
@@ -142,6 +143,8 @@ class $modify(BeamPlayLayer, PlayLayer) {
         auto& ctrl = BeamBotController::get();
         ctrl.m_currentTick = 0;
         ctrl.m_isBotHolding = false;
+        ctrl.m_nextEventIdx = 0;
+        ctrl.m_latchedReleaseNext = false;
         m_fields->m_tickAccum = 0.0f;
         m_fields->m_lastRays.clear();
 
@@ -170,16 +173,44 @@ class $modify(BeamPlayLayer, PlayLayer) {
             ctrl.m_currentTick += static_cast<uint32_t>(ticksThisFrame);
         }
 
-        // Per-frame search budget derived from targetTicksPerSec (default 2400 TPS = 10x real-time)
         const int frameBudget = std::max(
             24,
             static_cast<int>(cfg.targetTicksPerSec * std::max(dt, 1.0f / 240.0f))
         );
 
-        if (cfg.mode == beambot::SolverMode::PreCompute) {
-            // Replay best minimum-click schedule discovered so far
-            const bool wantHold = ctrl.pathfinder().sampleScheduleHold(ctrl.m_currentTick);
-            applyBotInput(this, wantHold);
+        if (cfg.mode == beambot::SolverMode::PreCompute || ctrl.m_playingPreCompute) {
+            // Replay pre-computed schedule locked to real player X position, latching 1-tick presses
+            const auto stats = ctrl.pathfinder().getStats();
+            if (stats.solutionFound || ctrl.m_playingPreCompute) {
+                if (ctrl.m_latchedReleaseNext) {
+                    applyBotInput(this, false);
+                    ctrl.m_latchedReleaseNext = false;
+                } else {
+                    const auto sched = ctrl.pathfinder().getBestSchedule();
+                    const float playerX = m_player1->getPositionX();
+                    const float curSpeed = ctrl.makeStartState(this).speed;
+                    const float lookaheadX = curSpeed * std::min(std::max(dt, 1.0f / 240.0f), 1.0f / 30.0f);
+                    bool sawPress = false;
+                    bool sawEvent = false;
+                    bool finalHold = ctrl.m_isBotHolding;
+                    while (ctrl.m_nextEventIdx < sched.size() && sched[ctrl.m_nextEventIdx].x <= playerX + lookaheadX) {
+                        const bool p = sched[ctrl.m_nextEventIdx].press;
+                        if (p) sawPress = true;
+                        finalHold = p;
+                        sawEvent = true;
+                        ++ctrl.m_nextEventIdx;
+                    }
+                    if (sawEvent) {
+                        if (sawPress && !finalHold) {
+                            // Never drop a 1-tick jump between 60/120 Hz frames: hold for 1 full frame!
+                            applyBotInput(this, true);
+                            ctrl.m_latchedReleaseNext = true;
+                        } else {
+                            applyBotInput(this, finalHold);
+                        }
+                    }
+                }
+            }
 
             if (m_fields->m_beamNode && !cfg.showDebugBeam) {
                 m_fields->m_beamNode->clear();
@@ -187,7 +218,7 @@ class $modify(BeamPlayLayer, PlayLayer) {
             return;
         }
 
-        // Live Compute Mode: shoot invisible beams ahead of player & advance min-click search
+        // Live Compute Mode: every tick, ray-simulate no-click vs full-arc jump to landing
         auto liveState = ctrl.makeStartState(this);
         liveState.tick = ctrl.m_currentTick;
 
@@ -205,7 +236,6 @@ class $modify(BeamPlayLayer, PlayLayer) {
         );
 
         if (triggerRollback) {
-            // All 240 ticks in the 1s window died -> snap back to known-safe state and re-branch
             if (m_player1) {
                 m_player1->setPosition({ safeRollback.x, safeRollback.y });
                 m_player1->m_yVelocity = static_cast<double>(safeRollback.yVel) / 60.0;
@@ -228,7 +258,9 @@ class $modify(BeamPlayLayer, PlayLayer) {
     }
 
     void onQuit() {
-        BeamBotController::get().pathfinder().stopPreCompute();
+        auto& ctrl = BeamBotController::get();
+        ctrl.m_playingPreCompute = false;
+        ctrl.pathfinder().stopPreCompute();
         PlayLayer::onQuit();
     }
 };

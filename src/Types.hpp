@@ -33,7 +33,32 @@ enum class ObjKind : uint8_t {
     PortalSpeed,
     PortalSize,
     JumpPad,
-    JumpOrb
+    JumpOrb,
+    SpecialBlock
+};
+
+enum class PadType : uint8_t {
+    Jump    = 0, // Yellow / Pink / Red velocity pad
+    Gravity = 1, // Blue gravity-flip pad
+    Spider  = 2  // Spider snap-flip pad
+};
+
+enum class BlockMod : uint8_t {
+    DBlock = 0, // Wave can slide on solids without dying
+    HBlock = 1, // Cube/Robot won't crash on ceilings
+    JBlock = 2, // Prevents jumping on landing
+    SBlock = 3  // Stops Dash orbs
+};
+
+enum class OrbType : uint8_t {
+    Yellow = 0, // upward jump (590)
+    Pink   = 1, // low jump (430)
+    Red    = 2, // high jump (790)
+    Blue   = 3, // gravity flip + gentle kick
+    Green  = 4, // gravity flip + strong jump
+    Black  = 5, // fast slam toward current floor
+    Dash   = 6, // straight horizontal dash
+    Spider = 7  // gravity flip + instant snap
 };
 
 struct AABB {
@@ -76,6 +101,11 @@ struct SimState {
     bool reachedGoal = false;
     uint32_t robotHoldTicks = 0;
     uint32_t lastOrbObjId = 0;
+    uint32_t lastPadObjId = 0;
+    bool dashing = false;
+    bool dBlockActive = false;
+    bool hBlockActive = false;
+    bool jBlockActive = false;
 
     inline void syncHitboxSize() noexcept {
         // Big player = 30x30 (half 15); Mini player = 18x18 (half 9, 0.6x scale)
@@ -99,6 +129,7 @@ struct SimState {
 struct InputEvent {
     uint32_t tick = 0;
     bool press = false;
+    float x = 0.0f;
 };
 
 struct BeamRay {
@@ -107,11 +138,19 @@ struct BeamRay {
     std::vector<std::pair<float, float>> points;
 };
 
+struct BeamResult {
+    bool survived = false;
+    bool landed = false;
+    int ticksSurvived = 0;
+    float endX = 0.0f;
+    float endY = 0.0f;
+};
+
 struct SolverConfig {
     bool enabled = true;
     SolverMode mode = SolverMode::LiveCompute;
     bool ship22Physics = true;      // false = Ship 2.1, true = Ship 2.2
-    int beamHorizonTicks = 48;      // Lookahead length per invisible beam
+    int beamHorizonTicks = 72;      // Base lookahead length per invisible beam (0.3s @ 240 TPS)
     int rollbackWindowTicks = 240;  // 1 full second at 240 TPS
     int targetTicksPerSec = 2400;   // 10s of game time per 1s real time
     int anchorIntervalTicks = 60;   // Save a known-safe anchor every 0.25s

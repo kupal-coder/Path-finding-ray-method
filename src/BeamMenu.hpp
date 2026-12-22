@@ -27,7 +27,10 @@ public:
 
     // Live replay/compute state
     bool m_isBotHolding = false;
+    bool m_playingPreCompute = false;
     uint32_t m_currentTick = 0;
+    size_t m_nextEventIdx = 0;
+    bool m_latchedReleaseNext = false;
 
 private:
     BeamBotController() : m_pathfinder(m_grid) {}
@@ -47,6 +50,8 @@ protected:
     CCLabelBMFont* m_budgetLabel = nullptr;
     CCLabelBMFont* m_rollbackLabel = nullptr;
     CCLabelBMFont* m_shipPhysLabel = nullptr;
+    CCMenuItemSpriteExtra* m_playPreComputeBtn = nullptr;
+    ButtonSprite* m_playPreComputeSpr = nullptr;
 
     void onToggleEnabled(CCObject* sender);
     void onToggleMode(CCObject* sender);
@@ -57,6 +62,7 @@ protected:
     void onToggleDebugBeam(CCObject* sender);
     void onToggleContinuous(CCObject* sender);
     void onPreCompute(CCObject* sender);
+    void onPlayPreCompute(CCObject* sender);
     void onStop(CCObject* sender);
     void onClear(CCObject* sender);
 
