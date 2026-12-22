@@ -51,7 +51,8 @@ StateKey Pathfinder::makeKey(const SimState& s) const noexcept {
               (s.upsideDown ? 2u : 0u) |
               ((static_cast<uint8_t>(s.mode) & 0x7u) << 2) |
               (s.isMini ? 32u : 0u) |
-              (s.ship22Physics ? 64u : 0u);
+              (s.ship22Physics ? 64u : 0u) |
+              (s.dashing ? 128u : 0u);
     return k;
 }
 

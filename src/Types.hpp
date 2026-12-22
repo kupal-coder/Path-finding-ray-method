@@ -33,7 +33,21 @@ enum class ObjKind : uint8_t {
     PortalSpeed,
     PortalSize,
     JumpPad,
-    JumpOrb
+    JumpOrb,
+    SpecialBlock
+};
+
+enum class PadType : uint8_t {
+    Jump    = 0, // Yellow / Pink / Red velocity pad
+    Gravity = 1, // Blue gravity-flip pad
+    Spider  = 2  // Spider snap-flip pad
+};
+
+enum class BlockMod : uint8_t {
+    DBlock = 0, // Wave can slide on solids without dying
+    HBlock = 1, // Cube/Robot won't crash on ceilings
+    JBlock = 2, // Prevents jumping on landing
+    SBlock = 3  // Stops Dash orbs
 };
 
 enum class OrbType : uint8_t {
@@ -87,6 +101,11 @@ struct SimState {
     bool reachedGoal = false;
     uint32_t robotHoldTicks = 0;
     uint32_t lastOrbObjId = 0;
+    uint32_t lastPadObjId = 0;
+    bool dashing = false;
+    bool dBlockActive = false;
+    bool hBlockActive = false;
+    bool jBlockActive = false;
 
     inline void syncHitboxSize() noexcept {
         // Big player = 30x30 (half 15); Mini player = 18x18 (half 9, 0.6x scale)

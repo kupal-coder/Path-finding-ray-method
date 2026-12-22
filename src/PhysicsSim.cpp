@@ -41,15 +41,25 @@ void SpatialGrid::queryXRange(float minX, float maxX, std::vector<uint32_t>& out
 }
 
 void PhysicsSim::applyModePhysics(SimState& s, bool pressedEdge, bool holding) const {
+    if (s.dashing) {
+        if (holding) {
+            s.yVel = 0.0f;
+            s.onGround = false;
+            return;
+        }
+        s.dashing = false;
+    }
+
     const float gSign = s.upsideDown ? -1.0f : 1.0f;
     const bool mini = s.isMini;
+    const bool canJump = !s.jBlockActive;
 
     switch (s.mode) {
         case GameMode::Cube: {
             const float jumpV = mini ? 495.0f : 590.0f;
             const float grav = mini ? 3550.0f : 2650.0f;
             const float maxV = mini ? 840.0f : 900.0f;
-            if (pressedEdge && s.onGround) {
+            if (pressedEdge && s.onGround && canJump) {
                 s.yVel = jumpV * gSign;
                 s.onGround = false;
             }
@@ -118,7 +128,7 @@ void PhysicsSim::applyModePhysics(SimState& s, bool pressedEdge, bool holding) c
             const float holdBoost = mini ? 1300.0f : 1100.0f;
             const float grav = mini ? 3500.0f : 2650.0f;
             const uint32_t maxHoldTicks = mini ? 48u : 60u;
-            if (pressedEdge && s.onGround) {
+            if (pressedEdge && s.onGround && canJump) {
                 s.yVel = jumpV * gSign;
                 s.onGround = false;
                 s.robotHoldTicks = 1;
@@ -165,6 +175,9 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
     const float ceilingY = 1400.0f - s.halfH;
 
     s.onGround = false;
+    s.dBlockActive = false;
+    s.hBlockActive = false;
+    s.jBlockActive = false;
 
     // Default floor
     if (s.y <= prevGroundY) {
@@ -187,6 +200,17 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
 
     for (uint32_t idx : m_queryScratch) {
         const GameObjectLite& obj = m_grid.objects()[idx];
+        if (obj.kind == ObjKind::SpecialBlock && playerBox.overlaps(obj.box)) {
+            const auto mod = static_cast<BlockMod>(obj.paramU8);
+            if (mod == BlockMod::DBlock) s.dBlockActive = true;
+            else if (mod == BlockMod::HBlock) s.hBlockActive = true;
+            else if (mod == BlockMod::JBlock) s.jBlockActive = true;
+            else if (mod == BlockMod::SBlock) s.dashing = false;
+        }
+    }
+
+    for (uint32_t idx : m_queryScratch) {
+        const GameObjectLite& obj = m_grid.objects()[idx];
         switch (obj.kind) {
             case ObjKind::Hazard: {
                 if (hazardBox.overlaps(obj.box)) {
@@ -197,10 +221,18 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
             }
             case ObjKind::Solid: {
                 if (s.mode == GameMode::Wave) {
-                    // GD Wave uses a smaller centered hitbox against solid geometry
+                    // GD Wave uses a smaller centered hitbox against solid geometry; D-blocks allow sliding
                     if (hazardBox.overlaps(obj.box)) {
-                        s.isDead = true;
-                        return;
+                        if (s.dBlockActive) {
+                            const float penTop = obj.box.maxY - playerBox.minY;
+                            const float penBottom = playerBox.maxY - obj.box.minY;
+                            if (penTop < penBottom) s.y = obj.box.maxY + s.halfH;
+                            else s.y = obj.box.minY - s.halfH;
+                            s.yVel = 0.0f;
+                        } else {
+                            s.isDead = true;
+                            return;
+                        }
                     }
                     break;
                 }
@@ -230,6 +262,9 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                         s.isDead = true;
                         return;
                     }
+                } else if (s.hBlockActive && penBottom > 0.0f && penBottom < 18.0f && !s.upsideDown) {
+                    s.y = obj.box.minY - s.halfH;
+                    if (s.yVel > 0.0f) s.yVel = 0.0f;
                 } else if (penLeft > 3.5f) {
                     s.isDead = true;
                     return;
@@ -238,9 +273,24 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
             }
             case ObjKind::JumpPad: {
                 if (playerBox.overlaps(obj.box)) {
-                    const float gSign = s.upsideDown ? -1.0f : 1.0f;
+                    const auto ptype = static_cast<PadType>(obj.paramU8);
                     const float scale = s.isMini ? 0.85f : 1.0f;
-                    s.yVel = (obj.paramF > 0.0f ? obj.paramF : 760.0f) * scale * gSign;
+                    if (ptype == PadType::Gravity) {
+                        if (s.lastPadObjId != static_cast<uint32_t>(obj.id)) {
+                            s.upsideDown = !s.upsideDown;
+                            s.yVel = s.upsideDown ? (260.0f * scale) : (-260.0f * scale);
+                            s.lastPadObjId = static_cast<uint32_t>(obj.id);
+                        }
+                    } else if (ptype == PadType::Spider) {
+                        if (s.lastPadObjId != static_cast<uint32_t>(obj.id)) {
+                            s.upsideDown = !s.upsideDown;
+                            s.yVel = s.upsideDown ? (2400.0f * scale) : (-2400.0f * scale);
+                            s.lastPadObjId = static_cast<uint32_t>(obj.id);
+                        }
+                    } else {
+                        const float gSign = s.upsideDown ? -1.0f : 1.0f;
+                        s.yVel = (obj.paramF > 0.0f ? obj.paramF : 760.0f) * scale * gSign;
+                    }
                     s.onGround = false;
                 }
                 break;
@@ -269,6 +319,7 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                             break;
                         }
                         case OrbType::Dash: {
+                            s.dashing = true;
                             s.yVel = 0.0f;
                             break;
                         }
@@ -316,6 +367,8 @@ void PhysicsSim::resolveCollisions(SimState& s, bool pressedEdge, bool holding) 
                 }
                 break;
             }
+            case ObjKind::SpecialBlock:
+                break;
         }
     }
 
