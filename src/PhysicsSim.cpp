@@ -309,7 +309,24 @@ bool PhysicsSim::probeBeam(
     uint64_t& ticksCounter,
     BeamRay* debugRay
 ) const {
+    return probeBeamDetailed(start, clickNow, sustainHold, horizonTicks, ticksCounter, debugRay, -1).survived;
+}
+
+BeamResult PhysicsSim::probeBeamDetailed(
+    const SimState& start,
+    bool clickNow,
+    bool sustainHold,
+    int horizonTicks,
+    uint64_t& ticksCounter,
+    BeamRay* debugRay,
+    int holdDurationTicks
+) const {
     SimState sim = start;
+    BeamResult res;
+    res.survived = true;
+    res.endX = sim.x;
+    res.endY = sim.y;
+
     if (debugRay) {
         debugRay->alive = true;
         debugRay->isClickBranch = clickNow;
@@ -319,23 +336,116 @@ bool PhysicsSim::probeBeam(
     }
 
     for (int i = 0; i < horizonTicks; ++i) {
-        const bool hold = (i == 0) ? clickNow : sustainHold;
+        bool hold = false;
+        if (i == 0) {
+            hold = clickNow;
+        } else if (holdDurationTicks >= 0) {
+            hold = clickNow && (i < holdDurationTicks);
+        } else {
+            hold = sustainHold;
+        }
+
         const bool alive = step(sim, hold);
         ++ticksCounter;
+        res.ticksSurvived = i + 1;
+        res.endX = sim.x;
+        res.endY = sim.y;
+        if (i > 0 && sim.onGround) {
+            res.landed = true;
+        }
 
         if (debugRay && (i % 2 == 0 || !alive || i == horizonTicks - 1)) {
             debugRay->points.emplace_back(sim.x, sim.y);
         }
 
         if (!alive) {
+            res.survived = false;
             if (debugRay) debugRay->alive = false;
-            return false;
+            return res;
         }
         if (sim.reachedGoal) {
-            return true;
+            res.survived = true;
+            return res;
         }
     }
-    return true;
+    return res;
+}
+
+BeamResult PhysicsSim::probeJumpToLanding(
+    const SimState& start,
+    int holdTicks,
+    int maxFlightTicks,
+    int postLandBufferTicks,
+    uint64_t& ticksCounter,
+    BeamRay* debugRay
+) const {
+    SimState sim = start;
+    // Ensure fresh click edge when testing a jump ray from grounded state
+    sim.isHolding = false;
+
+    BeamResult res;
+    res.survived = true;
+    res.landed = false;
+    res.endX = sim.x;
+    res.endY = sim.y;
+
+    if (debugRay) {
+        debugRay->alive = true;
+        debugRay->isClickBranch = true;
+        debugRay->points.clear();
+        debugRay->points.reserve(static_cast<size_t>(maxFlightTicks / 2 + 8));
+        debugRay->points.emplace_back(sim.x, sim.y);
+    }
+
+    bool leftGround = false;
+    int postLandTicksRemaining = -1;
+    const int totalCap = std::max(16, maxFlightTicks) + std::max(0, postLandBufferTicks);
+
+    for (int i = 0; i < totalCap; ++i) {
+        const bool hold = (i == 0) || (holdTicks > 1 && i < holdTicks && !res.landed);
+        const bool alive = step(sim, hold);
+        ++ticksCounter;
+        res.ticksSurvived = i + 1;
+        res.endX = sim.x;
+        res.endY = sim.y;
+
+        if (debugRay && (i % 3 == 0 || !alive || i == totalCap - 1)) {
+            debugRay->points.emplace_back(sim.x, sim.y);
+        }
+
+        if (!alive) {
+            res.survived = false;
+            if (debugRay) debugRay->alive = false;
+            return res;
+        }
+        if (sim.reachedGoal) {
+            res.survived = true;
+            return res;
+        }
+
+        if (!sim.onGround) {
+            leftGround = true;
+        } else if (leftGround && !res.landed) {
+            res.landed = true;
+            postLandTicksRemaining = std::max(0, postLandBufferTicks);
+            if (postLandTicksRemaining == 0) {
+                return res;
+            }
+            continue;
+        }
+
+        if (postLandTicksRemaining > 0) {
+            --postLandTicksRemaining;
+            if (postLandTicksRemaining == 0) {
+                return res;
+            }
+        } else if (!res.landed && i + 1 >= maxFlightTicks) {
+            // Exceeded max flight ticks without landing (e.g., mode portal mid-air)
+            return res;
+        }
+    }
+
+    return res;
 }
 
 } // namespace beambot
