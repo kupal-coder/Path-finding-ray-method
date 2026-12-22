@@ -107,11 +107,19 @@ struct BeamRay {
     std::vector<std::pair<float, float>> points;
 };
 
+struct BeamResult {
+    bool survived = false;
+    bool landed = false;
+    int ticksSurvived = 0;
+    float endX = 0.0f;
+    float endY = 0.0f;
+};
+
 struct SolverConfig {
     bool enabled = true;
     SolverMode mode = SolverMode::LiveCompute;
     bool ship22Physics = true;      // false = Ship 2.1, true = Ship 2.2
-    int beamHorizonTicks = 48;      // Lookahead length per invisible beam
+    int beamHorizonTicks = 72;      // Base lookahead length per invisible beam (0.3s @ 240 TPS)
     int rollbackWindowTicks = 240;  // 1 full second at 240 TPS
     int targetTicksPerSec = 2400;   // 10s of game time per 1s real time
     int anchorIntervalTicks = 60;   // Save a known-safe anchor every 0.25s
