@@ -56,8 +56,9 @@ void PhysicsSim::applyModePhysics(SimState& s, bool pressedEdge, bool holding) c
 
     switch (s.mode) {
         case GameMode::Cube: {
-            const float jumpV = mini ? 495.0f : 590.0f;
-            const float grav = mini ? 3550.0f : 2650.0f;
+            // Real GD 2.2 Cube physics (11.18 * 60 = 670.8 u/s, 0.958 * 3600 = 3448.8 u/s^2)
+            const float jumpV = mini ? 548.0f : 670.8f;
+            const float grav = mini ? 4260.0f : 3448.8f;
             const float maxV = mini ? 840.0f : 900.0f;
             if (pressedEdge && s.onGround && canJump) {
                 s.yVel = jumpV * gSign;

@@ -29,6 +29,8 @@ public:
     bool m_isBotHolding = false;
     bool m_playingPreCompute = false;
     uint32_t m_currentTick = 0;
+    size_t m_nextEventIdx = 0;
+    bool m_latchedReleaseNext = false;
 
 private:
     BeamBotController() : m_pathfinder(m_grid) {}

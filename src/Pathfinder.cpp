@@ -160,21 +160,24 @@ void Pathfinder::stopPreCompute() {
 void Pathfinder::reconstructScheduleLocked(int32_t goalNode) {
     if (goalNode < 0 || goalNode >= static_cast<int32_t>(m_arena.size())) return;
 
-    std::vector<std::pair<uint32_t, bool>> raw;
+    struct RawEv { uint32_t tick; bool hold; float x; };
+    std::vector<RawEv> raw;
     int32_t cur = goalNode;
     while (cur >= 0) {
         const auto& n = m_arena[cur];
-        raw.emplace_back(n.state.tick, n.inputHold);
+        // Record X right before this step executed so playback triggers on the exact position
+        const float triggerX = std::max(0.0f, n.state.x - n.state.speed * kSimDt);
+        raw.push_back({ n.state.tick, n.inputHold, triggerX });
         cur = n.parent;
     }
     std::reverse(raw.begin(), raw.end());
 
     m_bestSchedule.clear();
     bool prevHold = false;
-    for (const auto& [tick, hold] : raw) {
-        if (hold != prevHold) {
-            m_bestSchedule.push_back({ tick, hold });
-            prevHold = hold;
+    for (const auto& r : raw) {
+        if (r.hold != prevHold) {
+            m_bestSchedule.push_back({ r.tick, r.hold, r.x });
+            prevHold = r.hold;
         }
     }
 }

@@ -143,6 +143,8 @@ class $modify(BeamPlayLayer, PlayLayer) {
         auto& ctrl = BeamBotController::get();
         ctrl.m_currentTick = 0;
         ctrl.m_isBotHolding = false;
+        ctrl.m_nextEventIdx = 0;
+        ctrl.m_latchedReleaseNext = false;
         m_fields->m_tickAccum = 0.0f;
         m_fields->m_lastRays.clear();
 
@@ -177,11 +179,37 @@ class $modify(BeamPlayLayer, PlayLayer) {
         );
 
         if (cfg.mode == beambot::SolverMode::PreCompute || ctrl.m_playingPreCompute) {
-            // Replay pre-computed schedule once available (triggered from Play button or auto-mode)
+            // Replay pre-computed schedule locked to real player X position, latching 1-tick presses
             const auto stats = ctrl.pathfinder().getStats();
             if (stats.solutionFound || ctrl.m_playingPreCompute) {
-                const bool wantHold = ctrl.pathfinder().sampleScheduleHold(ctrl.m_currentTick);
-                applyBotInput(this, wantHold);
+                if (ctrl.m_latchedReleaseNext) {
+                    applyBotInput(this, false);
+                    ctrl.m_latchedReleaseNext = false;
+                } else {
+                    const auto sched = ctrl.pathfinder().getBestSchedule();
+                    const float playerX = m_player1->getPositionX();
+                    const float curSpeed = ctrl.makeStartState(this).speed;
+                    const float lookaheadX = curSpeed * std::min(std::max(dt, 1.0f / 240.0f), 1.0f / 30.0f);
+                    bool sawPress = false;
+                    bool sawEvent = false;
+                    bool finalHold = ctrl.m_isBotHolding;
+                    while (ctrl.m_nextEventIdx < sched.size() && sched[ctrl.m_nextEventIdx].x <= playerX + lookaheadX) {
+                        const bool p = sched[ctrl.m_nextEventIdx].press;
+                        if (p) sawPress = true;
+                        finalHold = p;
+                        sawEvent = true;
+                        ++ctrl.m_nextEventIdx;
+                    }
+                    if (sawEvent) {
+                        if (sawPress && !finalHold) {
+                            // Never drop a 1-tick jump between 60/120 Hz frames: hold for 1 full frame!
+                            applyBotInput(this, true);
+                            ctrl.m_latchedReleaseNext = true;
+                        } else {
+                            applyBotInput(this, finalHold);
+                        }
+                    }
+                }
             }
 
             if (m_fields->m_beamNode && !cfg.showDebugBeam) {
