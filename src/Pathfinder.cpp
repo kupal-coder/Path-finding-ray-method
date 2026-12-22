@@ -73,6 +73,7 @@ void Pathfinder::reset(const SimState& startState) {
     m_bestGoalNode = -1;
     m_bestGoalClicks = std::numeric_limits<uint32_t>::max();
     m_consecutiveDeadTicks = 0;
+    m_robotTargetHold = 0;
     m_rateTicksAccum = 0;
     m_rateWindowStart = std::chrono::steady_clock::now();
 
@@ -544,6 +545,13 @@ bool Pathfinder::liveStep(
                 }
             }
             if (liveState.mode == GameMode::Robot && liveState.robotHoldTicks > 0 && liveState.isHolding) {
+                if (m_robotTargetHold > 0) {
+                    outHold = (liveState.robotHoldTicks < m_robotTargetHold);
+                    m_consecutiveDeadTicks = 0;
+                    m_stats.ticksSimulated += liveProbeTicks;
+                    updateRateStatsLocked(liveProbeTicks);
+                    return true;
+                }
                 // Check full arc to landing before releasing Robot hold!
                 BeamRay releaseRay, holdRay;
                 const int fullHorizon = 180;
@@ -601,6 +609,7 @@ bool Pathfinder::liveStep(
             m_cfg.showDebugBeam ? &jumpRay : nullptr
         );
 
+        int chosenRobotHold = 1;
         if (!jumpRes.survived && liveState.mode == GameMode::Robot) {
             const int robotHolds[4] = { 14, 28, 44, 60 };
             for (int rh : robotHolds) {
@@ -616,6 +625,7 @@ bool Pathfinder::liveStep(
                 if (holdJumpRes.survived || holdJumpRes.ticksSurvived > jumpRes.ticksSurvived) {
                     jumpRes = holdJumpRes;
                     jumpRay = std::move(holdJumpRay);
+                    chosenRobotHold = rh;
                 }
                 if (jumpRes.survived) break;
             }
@@ -627,6 +637,7 @@ bool Pathfinder::liveStep(
         updateRateStatsLocked(liveProbeTicks);
 
         if (jumpRes.survived) {
+            if (liveState.mode == GameMode::Robot) m_robotTargetHold = static_cast<uint32_t>(chosenRobotHold);
             outHold = true;
             m_consecutiveDeadTicks = 0;
             return true;
@@ -673,7 +684,7 @@ bool Pathfinder::liveStep(
     // -------------------------------------------------------------------------
     int airHorizon = std::max(baseHorizon, 120);
     if (liveState.mode == GameMode::Ship || liveState.mode == GameMode::Swing) {
-        airHorizon = std::max(baseHorizon, 192);
+        airHorizon = std::max(baseHorizon, 240);
     } else if (liveState.mode == GameMode::UFO) {
         airHorizon = std::max(baseHorizon, 300);
     } else if (liveState.mode == GameMode::Wave) {
