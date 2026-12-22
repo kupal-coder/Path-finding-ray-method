@@ -286,6 +286,11 @@ beambot::SimState BeamBotController::makeStartState(PlayLayer* playLayer) const 
         s.ship22Physics = loadConfigFromSettings().ship22Physics;
         s.syncHitboxSize();
         s.onGround = p->m_isOnGround;
+        if (s.x < 10.0f && s.y < 104.0f) {
+            s.y = 90.0f + s.halfH;
+            s.yVel = 0.0f;
+            s.onGround = true;
+        }
         s.isHolding = p->m_holdingButtons[0];
         if (p->m_isShip) s.mode = beambot::GameMode::Ship;
         else if (p->m_isBall) s.mode = beambot::GameMode::Ball;
@@ -604,6 +609,8 @@ void BeamMenuPopup::onPlayPreCompute(CCObject*) {
     if (auto playLayer = PlayLayer::get()) {
         ctrl.m_currentTick = 0;
         ctrl.m_isBotHolding = false;
+        ctrl.m_nextEventIdx = 0;
+        ctrl.m_latchedReleaseNext = false;
         playLayer->resetLevel();
         if (playLayer->m_isPaused) {
             playLayer->resume();
