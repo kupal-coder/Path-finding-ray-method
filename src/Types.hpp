@@ -129,6 +129,7 @@ struct SimState {
 struct InputEvent {
     uint32_t tick = 0;
     bool press = false;
+    float x = 0.0f;
 };
 
 struct BeamRay {
