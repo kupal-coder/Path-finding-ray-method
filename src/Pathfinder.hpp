@@ -125,6 +125,7 @@ private:
     int32_t m_bestGoalNode = -1;
     uint32_t m_bestGoalClicks = UINT32_MAX;
     uint32_t m_consecutiveDeadTicks = 0;
+    uint32_t m_robotTargetHold = 0;
 
     std::vector<InputEvent> m_bestSchedule;
     std::vector<BeamRay> m_recentRays;

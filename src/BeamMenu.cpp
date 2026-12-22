@@ -40,9 +40,20 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
             lite.id = -1;
             break;
         case GameObjectType::Hazard:
-        case GameObjectType::AnimatedHazard:
+        case GameObjectType::AnimatedHazard: {
             lite.kind = beambot::ObjKind::Hazard;
+            const float w = lite.box.maxX - lite.box.minX;
+            const float h = lite.box.maxY - lite.box.minY;
+            // Circular saws / large square hazards: inset slightly so corners don't over-block
+            if (w >= 45.0f && std::fabs(w - h) < 10.0f) {
+                const float inset = w * 0.15f;
+                lite.box.minX += inset;
+                lite.box.maxX -= inset;
+                lite.box.minY += inset;
+                lite.box.maxY -= inset;
+            }
             break;
+        }
         case GameObjectType::YellowJumpPad:
             lite.kind = beambot::ObjKind::JumpPad;
             lite.paramF = 760.0f;
@@ -57,14 +68,17 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
             break;
         case GameObjectType::YellowJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Yellow);
             lite.paramF = 590.0f;
             break;
         case GameObjectType::PinkJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Pink);
             lite.paramF = 430.0f;
             break;
         case GameObjectType::RedJumpRing:
             lite.kind = beambot::ObjKind::JumpOrb;
+            lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Red);
             lite.paramF = 790.0f;
             break;
         case GameObjectType::CubePortal:
@@ -129,6 +143,58 @@ beambot::GameObjectLite classifyObject(GameObject* obj) {
             } else if (obj->m_objectID == 1334) {
                 lite.kind = beambot::ObjKind::PortalSpeed;
                 lite.paramF = 576.00f; // 4x
+            } else if (obj->m_objectID == 36) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Yellow);
+                lite.paramF = 590.0f;
+            } else if (obj->m_objectID == 141) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Pink);
+                lite.paramF = 430.0f;
+            } else if (obj->m_objectID == 1333) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Red);
+                lite.paramF = 790.0f;
+            } else if (obj->m_objectID == 84) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Blue);
+                lite.paramF = 260.0f;
+            } else if (obj->m_objectID == 1022) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Green);
+                lite.paramF = 590.0f;
+            } else if (obj->m_objectID == 1330) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Black);
+                lite.paramF = -900.0f;
+            } else if (obj->m_objectID == 1704 || obj->m_objectID == 1751) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Dash);
+                lite.paramF = 0.0f;
+            } else if (obj->m_objectID == 3004) {
+                lite.kind = beambot::ObjKind::JumpOrb;
+                lite.paramU8 = static_cast<uint8_t>(beambot::OrbType::Spider);
+                lite.paramF = 2400.0f;
+            } else if (obj->m_objectID == 67) {
+                lite.kind = beambot::ObjKind::JumpPad;
+                lite.paramU8 = static_cast<uint8_t>(beambot::PadType::Gravity);
+                lite.paramF = 260.0f;
+            } else if (obj->m_objectID == 3005) {
+                lite.kind = beambot::ObjKind::JumpPad;
+                lite.paramU8 = static_cast<uint8_t>(beambot::PadType::Spider);
+                lite.paramF = 2400.0f;
+            } else if (obj->m_objectID == 1755) {
+                lite.kind = beambot::ObjKind::SpecialBlock;
+                lite.paramU8 = static_cast<uint8_t>(beambot::BlockMod::DBlock);
+            } else if (obj->m_objectID == 1859) {
+                lite.kind = beambot::ObjKind::SpecialBlock;
+                lite.paramU8 = static_cast<uint8_t>(beambot::BlockMod::HBlock);
+            } else if (obj->m_objectID == 1813) {
+                lite.kind = beambot::ObjKind::SpecialBlock;
+                lite.paramU8 = static_cast<uint8_t>(beambot::BlockMod::JBlock);
+            } else if (obj->m_objectID == 1829) {
+                lite.kind = beambot::ObjKind::SpecialBlock;
+                lite.paramU8 = static_cast<uint8_t>(beambot::BlockMod::SBlock);
             } else {
                 lite.id = -1;
             }
@@ -184,6 +250,10 @@ void BeamBotController::extractLevelFromPlayLayer(PlayLayer* playLayer) {
         if (auto gameObj = static_cast<GameObject*>(obj)) {
             auto lite = classifyObject(gameObj);
             if (lite.id >= 0) {
+                // Assign unique IDs to orbs and pads so chained identical triggers each fire
+                if (lite.kind == beambot::ObjKind::JumpOrb || lite.kind == beambot::ObjKind::JumpPad) {
+                    lite.id = static_cast<int>(extracted.size()) + 1;
+                }
                 extracted.push_back(lite);
             }
         }
@@ -502,8 +572,13 @@ void BeamMenuPopup::onPreCompute(CCObject*) {
     refreshLabels();
 
     if (auto playLayer = PlayLayer::get()) {
+        if (playLayer->m_player1 &&
+            (playLayer->m_player1->m_isDead || playLayer->m_player1->getPositionX() > 200.0f)) {
+            playLayer->resetLevel();
+        }
         ctrl.extractLevelFromPlayLayer(playLayer);
         auto start = ctrl.makeStartState(playLayer);
+        start.tick = 0;
         ctrl.pathfinder().startPreCompute(start);
     } else {
         m_statusLabel->setString("Status: Enter level to auto-precompute");

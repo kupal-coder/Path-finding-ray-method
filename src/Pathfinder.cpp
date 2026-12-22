@@ -6,6 +6,24 @@
 
 namespace beambot {
 
+namespace {
+bool hasOrbNearby(const SimState& s, const SpatialGrid& grid) {
+    std::vector<uint32_t> hits;
+    const AABB pbox = s.getAABB();
+    AABB probe{ pbox.minX - 4.0f, pbox.minY - 4.0f, pbox.maxX + 6.0f, pbox.maxY + 4.0f };
+    grid.queryXRange(probe.minX, probe.maxX, hits);
+    for (uint32_t idx : hits) {
+        const auto& o = grid.objects()[idx];
+        if (o.kind == ObjKind::JumpOrb &&
+            static_cast<uint32_t>(o.id) != s.lastOrbObjId &&
+            probe.overlaps(o.box)) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 Pathfinder::Pathfinder(const SpatialGrid& grid)
     : m_grid(grid), m_sim(grid), m_rateWindowStart(std::chrono::steady_clock::now()) {}
 
@@ -33,7 +51,8 @@ StateKey Pathfinder::makeKey(const SimState& s) const noexcept {
               (s.upsideDown ? 2u : 0u) |
               ((static_cast<uint8_t>(s.mode) & 0x7u) << 2) |
               (s.isMini ? 32u : 0u) |
-              (s.ship22Physics ? 64u : 0u);
+              (s.ship22Physics ? 64u : 0u) |
+              (s.dashing ? 128u : 0u);
     return k;
 }
 
@@ -54,6 +73,7 @@ void Pathfinder::reset(const SimState& startState) {
     m_bestGoalNode = -1;
     m_bestGoalClicks = std::numeric_limits<uint32_t>::max();
     m_consecutiveDeadTicks = 0;
+    m_robotTargetHold = 0;
     m_rateTicksAccum = 0;
     m_rateWindowStart = std::chrono::steady_clock::now();
 
@@ -301,7 +321,8 @@ void Pathfinder::runSearchSlice(int tickBudget) {
                                   cur.state.mode == GameMode::UFO ||
                                   cur.state.mode == GameMode::Swing);
         const bool robotHoldActive = (cur.state.mode == GameMode::Robot && cur.state.robotHoldTicks > 0 && cur.state.robotHoldTicks < 60);
-        const bool allowHold = airHoldMode || cur.state.onGround || robotHoldActive;
+        const bool orbInRange = !airHoldMode && hasOrbNearby(cur.state, m_grid);
+        const bool allowHold = airHoldMode || cur.state.onGround || robotHoldActive || orbInRange;
 
         bool dangerAhead = true;
         if (!airHoldMode && cur.state.onGround) {
@@ -317,7 +338,7 @@ void Pathfinder::runSearchSlice(int tickBudget) {
 
         const bool order[2] = { false, true };
         for (bool wantHold : order) {
-            if (wantHold && (!allowHold || !dangerAhead)) {
+            if (wantHold && (!allowHold || (!dangerAhead && !orbInRange))) {
                 continue;
             }
             const uint32_t clickCost = (wantHold && !cur.state.isHolding) ? 1u : 0u;
@@ -493,7 +514,44 @@ bool Pathfinder::liveStep(
     // -------------------------------------------------------------------------
     if (!airHoldMode) {
         if (!liveState.onGround) {
+            // Proactively probe mid-air JumpOrbs (Yellow/Pink/Red/Blue/Green/Black/Dash/Spider)
+            if (hasOrbNearby(liveState, m_grid)) {
+                BeamRay skipRay, orbRay;
+                const int orbHorizon = 180;
+                BeamResult skipRes = m_sim.probeBeamDetailed(
+                    liveState, false, false, orbHorizon, liveProbeTicks,
+                    m_cfg.showDebugBeam ? &skipRay : nullptr
+                );
+                if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(skipRay));
+                if (skipRes.survived) {
+                    outHold = false;
+                    m_consecutiveDeadTicks = 0;
+                    m_stats.ticksSimulated += liveProbeTicks;
+                    updateRateStatsLocked(liveProbeTicks);
+                    return true;
+                }
+                const int maxOrbFlight = 480;
+                BeamResult orbRes = m_sim.probeJumpToLanding(
+                    liveState, 1, maxOrbFlight, 24, liveProbeTicks,
+                    m_cfg.showDebugBeam ? &orbRay : nullptr
+                );
+                if (m_cfg.showDebugBeam) outDebugRays.push_back(std::move(orbRay));
+                m_stats.ticksSimulated += liveProbeTicks;
+                updateRateStatsLocked(liveProbeTicks);
+                if (orbRes.survived || (skipRes.ticksSurvived <= 4 && orbRes.ticksSurvived > skipRes.ticksSurvived)) {
+                    outHold = !liveState.isHolding; // fresh edge click if already holding
+                    m_consecutiveDeadTicks = 0;
+                    return true;
+                }
+            }
             if (liveState.mode == GameMode::Robot && liveState.robotHoldTicks > 0 && liveState.isHolding) {
+                if (m_robotTargetHold > 0) {
+                    outHold = (liveState.robotHoldTicks < m_robotTargetHold);
+                    m_consecutiveDeadTicks = 0;
+                    m_stats.ticksSimulated += liveProbeTicks;
+                    updateRateStatsLocked(liveProbeTicks);
+                    return true;
+                }
                 // Check full arc to landing before releasing Robot hold!
                 BeamRay releaseRay, holdRay;
                 const int fullHorizon = 180;
@@ -551,6 +609,7 @@ bool Pathfinder::liveStep(
             m_cfg.showDebugBeam ? &jumpRay : nullptr
         );
 
+        int chosenRobotHold = 1;
         if (!jumpRes.survived && liveState.mode == GameMode::Robot) {
             const int robotHolds[4] = { 14, 28, 44, 60 };
             for (int rh : robotHolds) {
@@ -566,6 +625,7 @@ bool Pathfinder::liveStep(
                 if (holdJumpRes.survived || holdJumpRes.ticksSurvived > jumpRes.ticksSurvived) {
                     jumpRes = holdJumpRes;
                     jumpRay = std::move(holdJumpRay);
+                    chosenRobotHold = rh;
                 }
                 if (jumpRes.survived) break;
             }
@@ -577,6 +637,7 @@ bool Pathfinder::liveStep(
         updateRateStatsLocked(liveProbeTicks);
 
         if (jumpRes.survived) {
+            if (liveState.mode == GameMode::Robot) m_robotTargetHold = static_cast<uint32_t>(chosenRobotHold);
             outHold = true;
             m_consecutiveDeadTicks = 0;
             return true;
@@ -623,7 +684,7 @@ bool Pathfinder::liveStep(
     // -------------------------------------------------------------------------
     int airHorizon = std::max(baseHorizon, 120);
     if (liveState.mode == GameMode::Ship || liveState.mode == GameMode::Swing) {
-        airHorizon = std::max(baseHorizon, 192);
+        airHorizon = std::max(baseHorizon, 240);
     } else if (liveState.mode == GameMode::UFO) {
         airHorizon = std::max(baseHorizon, 300);
     } else if (liveState.mode == GameMode::Wave) {
